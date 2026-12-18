@@ -1,4 +1,4 @@
-"""Brother PrinterSwitch v1.9 builder (pure Python, Windows-friendly).
+"""Brother PrinterSwitch v2.0 builder (pure Python, Windows-friendly).
 
 Compared with the v1.5 builder this script does not need GNU binutils (as/objcopy)
 or Pillow: the tiny x64 launcher is assembled here, and the icon/manifest resource
@@ -10,19 +10,20 @@ machines (CreateProcess fails with access denied). The payload is now stored in
 the executable itself and a short bootstrap command reads it back from disk.
 
 Usage:  python build.py
-Output: dist/Brother_PrinterSwitch_v1.9.exe
+Output: dist/Brother_PrinterSwitch_v2.0.exe
 """
 from pathlib import Path
 import base64, gzip, struct
 
 ROOT = Path(__file__).resolve().parent
-VERSION = '1.9'
+VERSION = '2.0'
 EXE_NAME = 'Brother_PrinterSwitch_v%s.exe' % VERSION
 DIST_DIR = ROOT / 'dist'
 OLD_EXE = Path(r'C:\Users\14212\Downloads\Brother_PrinterSwitch_v1.5.exe')
 if not OLD_EXE.exists():
     # The v1.5 donor is absent on this machine; reuse a shipped v1.7 exe as .rsrc donor.
     for cand in (DIST_DIR / EXE_NAME, ROOT / EXE_NAME,
+                 DIST_DIR / 'Brother_PrinterSwitch_v1.9.exe', ROOT / 'Brother_PrinterSwitch_v1.9.exe',
                  DIST_DIR / 'Brother_PrinterSwitch_v1.8.exe', ROOT / 'Brother_PrinterSwitch_v1.8.exe',
                  DIST_DIR / 'Brother_PrinterSwitch_v1.7.exe', ROOT / 'Brother_PrinterSwitch_v1.7.exe',
                  ROOT / 'backup_v1.7_2026-12-17' / 'Brother_PrinterSwitch_v1.7.exe'):
@@ -225,8 +226,8 @@ for i in range(nsec0):
 old_rsrc_vsize, old_rsrc_rva, _, old_rsrc_raw = old_secs['.rsrc']
 
 rsrc = bytearray(old[old_rsrc_raw:old_rsrc_raw + old_rsrc_vsize])
-rsrc = bytearray(bytes(rsrc).replace(b'1.4.0.0', b'1.9.0.0').replace(b'1.7.0.0', b'1.9.0.0').replace(b'1.8.0.0', b'1.9.0.0')
-                     .replace(b'PrinterSwitchV14', b'PrinterSwitchV19').replace(b'PrinterSwitchV17', b'PrinterSwitchV19').replace(b'PrinterSwitchV18', b'PrinterSwitchV19'))
+rsrc = bytearray(bytes(rsrc).replace(b'1.4.0.0', b'1.9.0.0').replace(b'1.7.0.0', b'1.9.0.0').replace(b'1.8.0.0', b'2.0.0.0').replace(b'1.9.0.0', b'2.0.0.0')
+                     .replace(b'PrinterSwitchV14', b'PrinterSwitchV19').replace(b'PrinterSwitchV17', b'PrinterSwitchV19').replace(b'PrinterSwitchV18', b'PrinterSwitchV20').replace(b'PrinterSwitchV19', b'PrinterSwitchV20'))
 rsrc_rva = (0x1000 + len(flat) + 4095) // 4096 * 4096
 delta = rsrc_rva - old_rsrc_rva
 

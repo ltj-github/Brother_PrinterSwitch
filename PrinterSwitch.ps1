@@ -53,6 +53,7 @@ public class RoundButton : Button {
  public Color BorderColor = Color.FromArgb(208,219,232);
  public bool ShowBorder = true;
  public bool LeftAlign = false;
+ public Color GradientEnd = Color.Empty;
  bool hover=false;
  public RoundButton(){
   SetStyle(ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint|ControlStyles.OptimizedDoubleBuffer|ControlStyles.ResizeRedraw, true);
@@ -78,11 +79,16 @@ public class RoundButton : Button {
   Color outer=(Parent!=null)?Parent.BackColor:BackColor;
   using(var ob=new SolidBrush(outer)) g.FillRectangle(ob,ClientRectangle);
   Color fill=Enabled?BackColor:Color.FromArgb(238,242,247);
-  if(Enabled && hover) fill=Shift(fill,-10);
+  Color fill2=(Enabled && !GradientEnd.IsEmpty)?GradientEnd:Color.Empty;
+  if(Enabled && hover){ fill=Shift(fill,-10); if(!fill2.IsEmpty) fill2=Shift(fill2,-10); }
   float rad=Math.Min((float)Radius,Math.Min(Width,Height)/2f);
   using(var path=MakePath(new RectangleF(0.5f,0.5f,Width-1f,Height-1f),rad))
-  using(var b=new SolidBrush(fill)){
-   g.FillPath(b,path);
+  {
+   if(!fill2.IsEmpty){
+    using(var gb=new LinearGradientBrush(new RectangleF(0,0,Width,Height+1),fill2,fill,90f)) g.FillPath(gb,path);
+   } else {
+    using(var b=new SolidBrush(fill)) g.FillPath(b,path);
+   }
    if(ShowBorder){ using(var pen=new Pen(Enabled?BorderColor:Color.FromArgb(226,232,240),1f)) g.DrawPath(pen,path); }
   }
   Color fg=Enabled?ForeColor:Color.FromArgb(148,163,184);
@@ -102,6 +108,7 @@ public class RoundButton : Button {
  }
 }
 public class AaaLabel : Label {
+ public bool Ellipsis = false;
  public AaaLabel(){
   SetStyle(ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint|ControlStyles.OptimizedDoubleBuffer|ControlStyles.ResizeRedraw|ControlStyles.SupportsTransparentBackColor, true);
   BackColor=Color.Transparent;
@@ -122,6 +129,7 @@ public class AaaLabel : Label {
     case ContentAlignment.BottomCenter: sf.Alignment=StringAlignment.Center; sf.LineAlignment=StringAlignment.Far; break;
     default: sf.Alignment=StringAlignment.Far; sf.LineAlignment=StringAlignment.Far; break;
    }
+   if(Ellipsis){ sf.FormatFlags=StringFormatFlags.NoWrap; sf.Trimming=StringTrimming.EllipsisCharacter; }
    using(var br=new SolidBrush(ForeColor)) g.DrawString(Text,Font,br,new RectangleF(0,0,Width,Height),sf);
   }
  }
@@ -666,7 +674,7 @@ try {
 $diagBody=@'
 try {
  try { Import-Module PrintManagement,CimCmdlets,NetTCPIP -ErrorAction SilentlyContinue } catch {}
- $report=@('Brother V1.9',(Get-Date).ToString(),($cfg -join ' | '))
+ $report=@('Brother V2.0',(Get-Date).ToString(),($cfg -join ' | '))
  try { $report+= (Get-Printer | Format-Table Name,DriverName,PortName -AutoSize | Out-String) } catch { $report+=('Get-Printer 失败：'+$_.Exception.Message) }
  try { $report+= (Get-PrinterDriver | Where-Object {$_.Name -like '*Brother*'} | Format-Table Name | Out-String) } catch {}
  try { $report+= (Test-NetConnection $cfg[0] -Port 515 -WarningAction SilentlyContinue | Format-List * | Out-String) } catch { $report+=('Test-NetConnection 失败：'+$_.Exception.Message) }
@@ -698,6 +706,7 @@ function Write-Log([string]$line){
 function Status([string]$title,[string]$detail,[string]$tone='info'){
  $status.Text=$title;$details.Text=$detail
  switch($tone){'ok'{$status.ForeColor=[Drawing.Color]::FromArgb(12,120,96)}'warn'{$status.ForeColor=[Drawing.Color]::FromArgb(172,92,15)}'bad'{$status.ForeColor=[Drawing.Color]::FromArgb(174,46,55)}default{$status.ForeColor=[Drawing.Color]::FromArgb(25,61,105)}}
+ try{ Update-Layout }catch{}
 }
 function Show-Assessment($mode,$a){
  $tone='warn';if($a.Ready -and $a.Physical -and -not $a.Virtual){$tone='ok'}
@@ -709,6 +718,7 @@ function Choose-Default([string]$q,[string]$note=''){
  $script:target=$q
  $selected.Text='已选择：'+$q
  if($note){Write-Log $note}
+ try{ Update-Layout }catch{}
 }
 function Update-LegacyButton([int]$v){
  try {
@@ -739,8 +749,9 @@ function Set-ModeButtons([string]$mode){
  Update-ModeBadge $mode
  foreach($pair in @(@($lanButton,'LAN',$icWifi),@($directButton,'Direct',$icWifi),@($usbButton,'USB',$icUsb))){
   $b=$pair[0];$m=$pair[1];$g=$pair[2]
-  if($mode -eq $m){$b.BackColor=$blue;$b.ForeColor=[Drawing.Color]::White;$b.FlatAppearance.BorderSize=0;Set-Icon $b $g '#FFFFFF' 18}
-  else{$b.BackColor=[Drawing.Color]::FromArgb(246,249,253);$b.ForeColor=$ink;$b.FlatAppearance.BorderSize=1;Set-Icon $b $g '#1C2D46' 18}
+  if($mode -eq $m){$b.BackColor=$blue;$b.GradientEnd=[Drawing.Color]::FromArgb(59,138,232);$b.ForeColor=[Drawing.Color]::White;$b.FlatAppearance.BorderSize=0;Set-Icon $b $g '#FFFFFF' 18}
+  else{$b.BackColor=[Drawing.Color]::FromArgb(246,249,253);$b.GradientEnd=[Drawing.Color]::Empty;$b.ForeColor=$ink;$b.FlatAppearance.BorderSize=1;Set-Icon $b $g '#1C2D46' 18}
+  try{$b.Invalidate()}catch{}
  }
 }
 function Run($action){
@@ -978,13 +989,15 @@ function Handle-BgResult([string]$kind,$res,[string]$err){
 }
 # ---------------------------------------------------------------- form ------
 $form=New-Object Windows.Forms.Form
-$form.Text='Brother 打印助手  |  v1.9'
-$form.StartPosition='CenterScreen';$form.ClientSize=New-Object Drawing.Size(860,520)
-$form.MinimumSize=New-Object Drawing.Size(876,560);$form.MaximizeBox=$false
-$form.FormBorderStyle='FixedSingle';$form.AutoScaleMode='Dpi'
+$form.Text='Brother 打印助手  |  v2.0'
+$form.StartPosition='CenterScreen'
+$form.FormBorderStyle='Sizable';$form.MaximizeBox=$true;$form.MinimizeBox=$true
+$form.AutoScaleMode='None'
+$form.ClientSize=New-Object Drawing.Size(880,620)
 $form.BackColor=[Drawing.Color]::FromArgb(241,245,250);$form.Font=New-Object Drawing.Font('Microsoft YaHei UI',10)
 $ink=[Drawing.Color]::FromArgb(28,45,70);$muted=[Drawing.Color]::FromArgb(85,101,124);$blue=[Drawing.Color]::FromArgb(30,99,181)
 $teal=[Drawing.Color]::FromArgb(13,120,112);$violet=[Drawing.Color]::FromArgb(109,40,217);$green=[Drawing.Color]::FromArgb(18,150,110);$slate=[Drawing.Color]::FromArgb(100,116,139)
+$blueTop=[Drawing.Color]::FromArgb(59,138,232)
 function Set-Round($ctrl,[int]$r=10){
  try {
   $d=$r*2;$w=$ctrl.Width;$h=$ctrl.Height
@@ -993,7 +1006,7 @@ function Set-Round($ctrl,[int]$r=10){
   $ctrl.Region=New-Object Drawing.Region($gp)
  } catch {}
 }
-function Label($parent,[string]$txt,[int]$x,[int]$y,[int]$w,[int]$h,[int]$size=10,[bool]$bold=$false){
+function Label($parent,[string]$txt,[int]$x,[int]$y,[int]$w,[int]$h,[float]$size=10,[bool]$bold=$false){
  $l=New-Object AaaLabel;$l.Text=$txt;$l.Location=New-Object Drawing.Point($x,$y);$l.Size=New-Object Drawing.Size($w,$h);$l.ForeColor=$ink
  $style=[Drawing.FontStyle]::Regular;if($bold){$style=[Drawing.FontStyle]::Bold}
  $l.Font=New-Object Drawing.Font('Microsoft YaHei UI',$size,$style);$parent.Controls.Add($l);return $l
@@ -1004,8 +1017,27 @@ function Panel($x,$y,$w,$h){
 function Button($parent,$txt,$x,$y,$w,$h,$primary=$false){
  $b=New-Object RoundButton;$b.Text=$txt;$b.Location=New-Object Drawing.Point($x,$y);$b.Size=New-Object Drawing.Size($w,$h)
  $b.ForeColor=$ink;$b.BackColor=[Drawing.Color]::FromArgb(246,249,253)
- if($primary){$b.BackColor=$blue;$b.ForeColor=[Drawing.Color]::White;$b.ShowBorder=$false}
+ if($primary){$b.BackColor=$blue;$b.GradientEnd=$blueTop;$b.ForeColor=[Drawing.Color]::White;$b.ShowBorder=$false}
  $b.Cursor=[Windows.Forms.Cursors]::Hand;$parent.Controls.Add($b);return $b
+}
+# ---- measurement helpers (DPI / font aware, used by the responsive layout) ----
+$script:mg=[Drawing.Graphics]::FromImage((New-Object Drawing.Bitmap(4,4)))
+try{$script:mg.TextRenderingHint=[Drawing.Text.TextRenderingHint]::AntiAliasGridFit}catch{}
+function Measure-TextW([string]$text,[Drawing.Font]$font){
+ try{ return [int][Math]::Ceiling($script:mg.MeasureString($text,$font).Width) }catch{ return 0 }
+}
+function Measure-LineH([Drawing.Font]$font){
+ try{ return [int][Math]::Ceiling($script:mg.MeasureString('打印模式Ag',$font).Height) }catch{ return 20 }
+}
+function Measure-TextH([string]$text,[Drawing.Font]$font,[int]$width){
+ if(-not $text){return 0}
+ if($width -lt 20){$width=20}
+ try{
+  $sf=New-Object Drawing.StringFormat
+  $sz=$script:mg.MeasureString($text,$font,(New-Object Drawing.SizeF([float]$width,[float]20000)),$sf)
+  $sf.Dispose()
+  return [int][Math]::Ceiling($sz.Height)
+ }catch{ return 0 }
 }
 $icWifi=[string][char]0xE701;$icUsb=[string][char]0xE88E;$icRefresh=[string][char]0xE72C;$icSave=[string][char]0xE74E
 $icGear=[string][char]0xE713;$icPrint=[string][char]0xE749;$icList=[string][char]0xE8FD;$icDownload=[string][char]0xE896
@@ -1038,33 +1070,71 @@ function Set-Icon($b,[string]$glyph,[string]$hex='#1C2D46',[int]$px=16){
  $img=Get-Icon $glyph $hex $px
  if($img){$b.Image=$img}
 }
+# ---- GitHub mark (octocat) pre-rendered 128px PNGs, embedded as base64 ----
+$script:ghB64=@{
+ ink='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'
+ white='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'
+}
+$script:ghCache=@{}
+function Get-GhIcon([int]$px=18,[string]$color='ink'){
+ $key=$color+'|'+$px
+ if($script:ghCache.ContainsKey($key)){return $script:ghCache[$key]}
+ try {
+  $bytes=[Convert]::FromBase64String([string]$script:ghB64[$color])
+  $ms=New-Object IO.MemoryStream(,$bytes)
+  $src=[Drawing.Image]::FromStream($ms)
+  $bmp=New-Object Drawing.Bitmap($px,$px)
+  $g=[Drawing.Graphics]::FromImage($bmp)
+  $g.InterpolationMode='HighQualityBicubic';$g.PixelOffsetMode='HighQuality';$g.SmoothingMode='HighQuality';$g.Clear([Drawing.Color]::Transparent)
+  $g.DrawImage($src,0,0,$px,$px)
+  $g.Dispose();$src.Dispose();$ms.Dispose()
+  $script:ghCache[$key]=$bmp
+  return $bmp
+ } catch { return $null }
+}
+# ---- header ----
 $brand=New-Object Windows.Forms.PictureBox
 $brand.Location=New-Object Drawing.Point(20,12);$brand.Size=New-Object Drawing.Size(40,40);$brand.BackColor=[Drawing.Color]::Transparent
-$brand.Add_Paint({param($s,$e) try{$g=$e.Graphics;$g.SmoothingMode='AntiAlias';$g.InterpolationMode='HighQualityBicubic';$g.PixelOffsetMode='HighQuality';$br=New-Object Drawing.SolidBrush($blue);$gp=New-Object Drawing.Drawing2D.GraphicsPath;$gp.AddArc(0,0,20,20,180,90);$gp.AddArc(20,0,20,20,270,90);$gp.AddArc(20,20,20,20,0,90);$gp.AddArc(0,20,20,20,90,90);$gp.CloseFigure();$g.FillPath($br,$gp);$img=Get-Icon ([string][char]0xE701) '#FFFFFF' 24;if($img){$g.DrawImage($img,8,8,24,24)};$br.Dispose();$gp.Dispose()}catch{}})
+$brand.Add_Paint({param($s,$e) try{
+ $g=$e.Graphics;$g.SmoothingMode='AntiAlias';$g.InterpolationMode='HighQualityBicubic';$g.PixelOffsetMode='HighQuality'
+ $gp=New-Object Drawing.Drawing2D.GraphicsPath
+ $gp.AddArc(0,0,24,24,180,90);$gp.AddArc(16,0,24,24,270,90);$gp.AddArc(16,16,24,24,0,90);$gp.AddArc(0,16,24,24,90,90);$gp.CloseFigure()
+ $gb=New-Object Drawing.Drawing2D.LinearGradientBrush((New-Object Drawing.RectangleF(0,0,40,41)),[Drawing.Color]::FromArgb(59,138,232),[Drawing.Color]::FromArgb(30,99,181),90.0)
+ $g.FillPath($gb,$gp)
+ $img=Get-Icon ([string][char]0xE701) '#FFFFFF' 24;if($img){$g.DrawImage($img,8,8,24,24)}
+ $gb.Dispose();$gp.Dispose()
+}catch{}})
 $form.Controls.Add($brand)
-$header=Label $form 'Brother 打印助手' 68 11 430 34 20 $true
+$header=Label $form 'Brother 打印助手' 68 10 430 36 20 $true
 $sub=Label $form 'DCP-T725DW  ·  LAN / Wi-Fi Direct / USB  ·  一键切换' 70 46 520 22 10
 $sub.ForeColor=$muted
-$ver=Label $form 'V1.9' 740 40 100 22 11 $true;$ver.ForeColor=$blue;$ver.TextAlign='MiddleRight'
 $ghUrl='https://github.com/ltj-github/Brother_PrinterSwitch'
-$ghLink=New-Object AaaLabel
-$ghLink.Text='GitHub 项目与下载 ↗';$ghLink.Location=New-Object Drawing.Point(640,14);$ghLink.Size=New-Object Drawing.Size(200,22);$ghLink.TextAlign='MiddleRight'
-$ghLink.Font=New-Object Drawing.Font('Microsoft YaHei UI',10,[Drawing.FontStyle]::Underline);$ghLink.ForeColor=$blue;$ghLink.Cursor=[Windows.Forms.Cursors]::Hand;$form.Controls.Add($ghLink)
+$ghLink=New-Object RoundButton
+$ghLink.Text='GitHub 项目与下载';$ghLink.Font=New-Object Drawing.Font('Microsoft YaHei UI',10,[Drawing.FontStyle]::Regular)
+$ghLink.BackColor=[Drawing.Color]::White;$ghLink.ForeColor=$ink;$ghLink.BorderColor=[Drawing.Color]::FromArgb(208,219,232);$ghLink.Radius=15
+$ghLink.Cursor=[Windows.Forms.Cursors]::Hand
+$ghi=Get-GhIcon 18 'ink';if($ghi){$ghLink.Image=$ghi}
 $ghLink.Add_Click({try{Start-Process $ghUrl}catch{}})
-$p1=Panel 20 80 820 118
+$form.Controls.Add($ghLink)
+$ver=New-Object RoundPanel
+$ver.Radius=10;$ver.DrawBorder=$false;$ver.BackColor=[Drawing.Color]::FromArgb(232,241,252);$ver.ForeColor=$blue;$ver.CenterText='V2.0'
+$ver.Font=New-Object Drawing.Font('Microsoft YaHei UI',9,[Drawing.FontStyle]::Bold)
+$form.Controls.Add($ver)
+# ---- status card ----
+$p1=Panel 20 80 840 118
 $modeBadge=New-Object RoundPanel
 $modeBadge.Radius=12;$modeBadge.DrawBorder=$false;$modeBadge.Location=New-Object Drawing.Point(16,12);$modeBadge.Size=New-Object Drawing.Size(92,24);$modeBadge.BackColor=$slate
 $modeBadge.CenterText='未连接';$modeBadge.ForeColor=[Drawing.Color]::White;$modeBadge.Font=New-Object Drawing.Font('Microsoft YaHei UI',9,[Drawing.FontStyle]::Bold)
 $p1.Controls.Add($modeBadge)
-$status=Label $p1 '正在读取当前连接…' 118 9 580 28 13 $true
+$status=Label $p1 '正在读取当前连接…' 118 9 440 28 13 $true
 $selected=Label $p1 '已选择：未指定' 16 42 560 26 12 $true
-$details=Label $p1 '检测实际 Wi-Fi 与 TCP 515；连通不等于物理打印完成。' 16 72 556 38 9
+$details=Label $p1 '检测实际 Wi-Fi 与 TCP 515；连通不等于物理打印完成。' 16 72 560 38 9
 $details.ForeColor=$muted
 $cancelButton=Button $p1 '取消连接' 714 10 92 28
 $cancelButton.BringToFront()
 $cancelButton.Enabled=$false
 $stepPic=New-Object Windows.Forms.PictureBox
-$stepPic.Location=New-Object Drawing.Point(592,38);$stepPic.Size=New-Object Drawing.Size(212,58);$stepPic.BackColor=[Drawing.Color]::White
+$stepPic.Location=New-Object Drawing.Point(612,38);$stepPic.Size=New-Object Drawing.Size(212,58);$stepPic.BackColor=[Drawing.Color]::White
 $p1.Controls.Add($stepPic)
 $script:stepState=0
 $stepPic.Add_Paint({
@@ -1092,8 +1162,11 @@ $stepPic.Add_Paint({
   $f.Dispose();$fn.Dispose();$sf.Dispose();$bGreen.Dispose();$bBlue.Dispose();$bGray.Dispose();$bTxt.Dispose();$bW.Dispose();$pen.Dispose()
  } catch {}
 })
-$p2=Panel 20 208 820 94
-[void](Label $p2 '打印模式' 15 8 740 22 11 $true)
+# ---- print mode card ----
+$p2=Panel 20 208 840 94
+$p2Title=Label $p2 '打印模式' 15 8 200 22 11 $true
+$p2Hint=Label $p2 '点击即切换并设为系统默认 · 已打开的 Word 自动跟随' 380 9 445 20 9
+$p2Hint.ForeColor=$muted;$p2Hint.TextAlign='MiddleRight';$p2Hint.Ellipsis=$true
 $lanButton=Button $p2 '切换 LAN' 15 36 190 46 $true
 $directButton=Button $p2 '切换 Wi-Fi Direct' 215 36 190 46 $true
 $usbButton=Button $p2 'USB 有线' 415 36 190 46
@@ -1101,37 +1174,57 @@ $refreshButton=Button $p2 '刷新检测' 615 36 190 46
 Set-Icon $usbButton $icUsb '#1C2D46' 18
 Set-Icon $refreshButton $icRefresh '#1C2D46' 18
 Set-ModeButtons ''
+# ---- collapsible advanced settings ----
 $advToggle=New-Object RoundButton
-$advToggle.Location=New-Object Drawing.Point(20,310);$advToggle.Size=New-Object Drawing.Size(820,32)
+$advToggle.Location=New-Object Drawing.Point(20,310);$advToggle.Size=New-Object Drawing.Size(840,34)
 $advToggle.Radius=8;$advToggle.LeftAlign=$true;$advToggle.ShowBorder=$true;$advToggle.BorderColor=[Drawing.Color]::FromArgb(208,219,232)
 $advToggle.BackColor=[Drawing.Color]::White;$advToggle.ForeColor=$ink;$advToggle.Font=New-Object Drawing.Font('Microsoft YaHei UI',10,[Drawing.FontStyle]::Bold)
 $advToggle.Cursor=[Windows.Forms.Cursors]::Hand
+Set-Icon $advToggle $icGear '#1C2D46' 16
 $form.Controls.Add($advToggle)
 $script:advOpen=$false
-$advToggle.Add_Click({$script:advOpen=-not [bool]$script:advOpen;Update-Layout})
-$p3=Panel 20 348 820 150
-[void](Label $p3 '网络配置' 15 8 740 22 11 $true)
+$script:advDelta=156
+$advToggle.Add_Click({
+ $script:advOpen=-not [bool]$script:advOpen
+ try {
+  if($form.WindowState -eq 'Normal'){
+   $d=if($script:advOpen){[int]$script:advDelta}else{-[int]$script:advDelta}
+   $nh=$form.ClientSize.Height+$d
+   try{$form.MinimumSize=New-Object Drawing.Size(0,0)}catch{}
+   $form.ClientSize=New-Object Drawing.Size($form.ClientSize.Width,[Math]::Max(200,$nh))
+  }
+ } catch {}
+ Update-Layout
+})
+$p3=Panel 20 348 840 150
+$p3Title=Label $p3 '网络配置' 15 8 200 22 11 $true
+$p3Hint=Label $p3 '修改后点保存设置；IP 变更需重新自动配置' 380 9 445 20 9
+$p3Hint.ForeColor=$muted;$p3Hint.TextAlign='MiddleRight';$p3Hint.Ellipsis=$true
 $labels=@('LAN IP','Direct IP','LAN Wi-Fi','Direct Wi-Fi','无线接口')
-$fields=@()
+$fieldLabels=@();$fields=@()
 for($i=0;$i -lt 5;$i++){
  $x=15;$y=34
  if($i -eq 1){$x=420};if($i -eq 2){$y=68};if($i -eq 3){$x=420;$y=68};if($i -eq 4){$y=102}
- [void](Label $p3 $labels[$i] $x ($y+3) 97 24 10)
- $t=New-Object Windows.Forms.TextBox;$t.Location=New-Object Drawing.Point(($x+99),$y);$t.Size=New-Object Drawing.Size(280,27);$t.Text=$cfg[$i];$t.BorderStyle='FixedSingle';$p3.Controls.Add($t);$fields+=$t
+ $lb=Label $p3 $labels[$i] $x ($y+3) 97 24 10
+ $fieldLabels+=$lb
+ $t=New-Object Windows.Forms.TextBox;$t.Location=New-Object Drawing.Point(($x+99),$y);$t.Size=New-Object Drawing.Size(280,27);$t.Text=$cfg[$i];$t.BorderStyle='FixedSingle'
+ $t.Font=New-Object Drawing.Font('Microsoft YaHei UI',10);$p3.Controls.Add($t);$fields+=$t
 }
 $save=Button $p3 '保存设置' 420 98 180 34
 $setup=Button $p3 '自动配置' 610 98 190 34 $true
 Set-Icon $save $icSave '#1C2D46' 16
 Set-Icon $setup $icGear '#FFFFFF' 16
-$p4=Panel 20 506 820 46
-$test=Button $p4 '打印测试页' 15 6 184 34
-$queue=Button $p4 '打开打印队列' 213 6 184 34
-$download=Button $p4 '官方驱动下载 ↗' 411 6 184 34
-$wifiSettings=Button $p4 'Windows Wi-Fi 设置' 609 6 184 34
+# ---- auxiliary actions ----
+$p4=Panel 20 506 840 46
+$test=Button $p4 '打印测试页' 15 6 190 34
+$queue=Button $p4 '打开打印队列' 215 6 190 34
+$download=Button $p4 '官方驱动下载 ↗' 415 6 190 34
+$wifiSettings=Button $p4 'Windows Wi-Fi 设置' 615 6 190 34
 Set-Icon $test $icPrint '#1C2D46' 16
 Set-Icon $queue $icList '#1C2D46' 16
 Set-Icon $download $icDownload '#1C2D46' 16
 Set-Icon $wifiSettings $icWifi '#1C2D46' 16
+# ---- bottom row ----
 $diag=Button $form '复制诊断信息' 20 560 210 34
 $webButton=Button $form '打开打印机网页' 240 560 210 34
 $legacyButton=Button $form '关闭 Windows 自动管理默认' 460 560 380 34
@@ -1139,25 +1232,168 @@ Set-Icon $diag $icCopy '#1C2D46' 16
 Set-Icon $webButton $icGlobe '#1C2D46' 16
 Set-Icon $legacyButton $icPower '#1C2D46' 16
 Update-LegacyButton -1
-$log=New-Object Windows.Forms.TextBox;$log.Location=New-Object Drawing.Point(20,602);$log.Size=New-Object Drawing.Size(820,58);$log.Multiline=$true;$log.ReadOnly=$true;$log.ScrollBars='Vertical';$log.BackColor=[Drawing.Color]::White;$log.ForeColor=$muted;$log.BorderStyle='None';$log.Font=New-Object Drawing.Font('Consolas',9);$form.Controls.Add($log)
+# ---- log card ----
+$logPanel=Panel 20 602 840 96
+$logTitle=Label $logPanel '运行日志' 14 7 200 20 9 $true
+$logTitle.ForeColor=$muted
+$log=New-Object Windows.Forms.TextBox;$log.Location=New-Object Drawing.Point(14,28);$log.Size=New-Object Drawing.Size(812,58);$log.Multiline=$true;$log.ReadOnly=$true;$log.ScrollBars='Vertical';$log.BackColor=[Drawing.Color]::White;$log.ForeColor=$muted;$log.BorderStyle='None';$log.Font=New-Object Drawing.Font('Consolas',9);$logPanel.Controls.Add($log)
 function Update-Steps([int]$st){
  $script:stepState=$st
  try{$stepPic.Invalidate()}catch{}
 }
-function Update-Layout {
- $open=[bool]$script:advOpen
+$script:inLayout=$false;$script:layoutAgain=$false;$script:layoutReady=$false
+$script:minCh=0;$script:minCw=0
+function Update-Layout([bool]$initial=$false){
+ if($script:inLayout){return}
+ $script:inLayout=$true;$script:layoutAgain=$false
  try {
+  $W=$form.ClientSize.Width
+  if($W -lt 300){return}
+  $M=20;$cw=$W-2*$M;$open=[bool]$script:advOpen
+  $hBtn=[Math]::Max(46,((Measure-LineH $lanButton.Font)+22))
+  $hBtnSm=[Math]::Max(34,((Measure-LineH $usbButton.Font)+14))
+  $hTitle=Measure-LineH $p2Title.Font
+  # header
+  $titleH=Measure-LineH $header.Font
+  $header.Top=10;$header.Height=$titleH
+  $sub.Top=10+$titleH-3;$sub.Height=Measure-LineH $sub.Font
+  $y=[Math]::Max(($brand.Bottom+10),($sub.Top+$sub.Height+12))
+  $ghW=[Math]::Max(172,((Measure-TextW $ghLink.Text $ghLink.Font)+18+6+30))
+  $ghH=[Math]::Max(32,((Measure-LineH $ghLink.Font)+12))
+  $ghLink.Location=New-Object Drawing.Point(($W-$M-$ghW),12);$ghLink.Size=New-Object Drawing.Size($ghW,$ghH)
+  $verW=[Math]::Max(54,((Measure-TextW 'V2.0' $ver.Font)+22))
+  $ver.Location=New-Object Drawing.Point(($W-$M-$verW),(12+$ghH+6));$ver.Size=New-Object Drawing.Size($verW,22)
+  # status card (auto height: never clips wrapped text)
+  $leftW=$cw-256;if($leftW -lt 220){$leftW=220}
+  $lineTitle=Measure-LineH $status.Font
+  $hStatus=Measure-TextH $status.Text $status.Font ($leftW-102)
+  if($hStatus -lt $lineTitle){$hStatus=$lineTitle}
+  $status.SetBounds(118,9,($leftW-102),($hStatus+4))
+  $selTop=[Math]::Max(42,(9+$hStatus+4))
+  $lineSel=Measure-LineH $selected.Font
+  $hSel=Measure-TextH $selected.Text $selected.Font $leftW
+  if($hSel -lt $lineSel){$hSel=$lineSel}
+  $selected.SetBounds(16,$selTop,$leftW,($hSel+4))
+  $detTop=$selTop+$hSel+4
+  $lineDet=Measure-LineH $details.Font
+  $hDet=Measure-TextH $details.Text $details.Font $leftW
+  if($hDet -lt $lineDet){$hDet=$lineDet}
+  $details.SetBounds(16,$detTop,$leftW,($hDet+4))
+  $p1H=[Math]::Max(118,($detTop+$hDet+14))
+  $p1.Location=New-Object Drawing.Point($M,$y);$p1.Size=New-Object Drawing.Size($cw,$p1H)
+  $cancelButton.SetBounds(($cw-16-92),10,92,[Math]::Max(28,((Measure-LineH $cancelButton.Font)+10)))
+  $stepPic.Location=New-Object Drawing.Point(($cw-16-212),40)
+  # print mode card
+  $y=$y+$p1H+12
+  $row2=8+$hTitle+4
+  $p2H=$row2+$hBtn+12
+  $p2.Location=New-Object Drawing.Point($M,$y);$p2.Size=New-Object Drawing.Size($cw,$p2H)
+  $p2Title.SetBounds(15,8,200,$hTitle)
+  $p2Hint.SetBounds(($cw-15-430),8,430,$hTitle)
+  $gap=10;$bw=[int][Math]::Floor(($cw-30-3*$gap)/4)
+  $lanButton.SetBounds(15,$row2,$bw,$hBtn)
+  $directButton.SetBounds((15+$bw+$gap),$row2,$bw,$hBtn)
+  $usbButton.SetBounds((15+2*($bw+$gap)),$row2,$bw,$hBtn)
+  $refreshButton.SetBounds((15+3*($bw+$gap)),$row2,$bw,$hBtn)
+  # advanced toggle
+  $y=$y+$p2H+10
+  $advH=[Math]::Max(34,((Measure-LineH $advToggle.Font)+12))
+  $advToggle.Location=New-Object Drawing.Point($M,$y);$advToggle.Size=New-Object Drawing.Size($cw,$advH)
+  # network config card
+  $p3Top=$y+$advH+6
+  $tbH=[Math]::Max(27,((Measure-LineH $fields[0].Font)+8))
+  $rowPitch=$tbH+8
+  $r0=$row2;$r1=$r0+$rowPitch;$r2=$r1+$rowPitch
+  $p3H=[Math]::Max(($r2-3+$hBtnSm+12),($r2+$tbH+14))
+  $script:advDelta=$p3H+6
+  $colGap=20;$colW=[int][Math]::Floor(($cw-30-$colGap)/2)
+  $lx=15;$rx=15+$colW+$colGap
+  $lw=0
+  foreach($lb in $fieldLabels){$wv=Measure-TextW $lb.Text $lb.Font;if($wv -gt $lw){$lw=$wv}}
+  $lw=$lw+10
+  $rows=@(@($lx,$r0,$colW),@($rx,$r0,$colW),@($lx,$r1,$colW),@($rx,$r1,$colW),@($lx,$r2,$colW))
+  for($i=0;$i -lt 5;$i++){
+   $cx0=$rows[$i][0];$cy0=$rows[$i][1];$cwn=$rows[$i][2]
+   $lbH=Measure-LineH $fieldLabels[$i].Font
+   $fieldLabels[$i].SetBounds($cx0,($cy0+[int](($tbH-$lbH)/2)),$lw,($lbH+2))
+   $fields[$i].SetBounds(($cx0+$lw),$cy0,($cwn-$lw),$tbH)
+  }
+  $setupW=[int][Math]::Max(150,[Math]::Min(190,($colW*0.5)))
+  $saveW=$colW-10-$setupW
+  $save.SetBounds($rx,($r2-3),$saveW,$hBtnSm)
+  $setup.SetBounds(($rx+$saveW+10),($r2-3),$setupW,$hBtnSm)
+  $p3.Location=New-Object Drawing.Point($M,$p3Top);$p3.Size=New-Object Drawing.Size($cw,$p3H)
   $p3.Visible=$open
-  if($open){$advToggle.Text='－  高级设置：网络配置 / 自动配置（点击收起）';$y=506}
-  else{$advToggle.Text='＋  高级设置：网络配置 / 自动配置（点击展开）';$y=350}
-  $p4.Top=$y
-  $by=$y+46+8
-  $diag.Top=$by;$webButton.Top=$by;$legacyButton.Top=$by
-  $log.Top=$by+34+8
-  $form.ClientSize=New-Object Drawing.Size(860,($log.Top+$log.Height+16))
- } catch {}
+  $p3Title.SetBounds(15,8,200,$hTitle)
+  $p3Hint.SetBounds(($cw-15-430),8,430,$hTitle)
+  if($open){$advToggle.Text='－  高级设置：网络配置 / 自动配置（点击收起）'}
+  else{$advToggle.Text='＋  高级设置：网络配置 / 自动配置（点击展开）'}
+  # auxiliary card
+  if($open){$y=$p3Top+$p3H+12}else{$y=$y+$advH+12}
+  $p4H=6+$hBtnSm+6
+  $p4.Location=New-Object Drawing.Point($M,$y);$p4.Size=New-Object Drawing.Size($cw,$p4H)
+  $test.SetBounds(15,6,$bw,$hBtnSm)
+  $queue.SetBounds((15+$bw+$gap),6,$bw,$hBtnSm)
+  $download.SetBounds((15+2*($bw+$gap)),6,$bw,$hBtnSm)
+  $wifiSettings.SetBounds((15+3*($bw+$gap)),6,$bw,$hBtnSm)
+  # bottom row (widths follow measured text; legacy button gets the remaining space)
+  $y=$y+$p4H+12
+  $avail=$cw-20
+  $minLegacy=[Math]::Max(280,((Measure-TextW $legacyButton.Text $legacyButton.Font)+16+6+30))
+  $legacyW=[int][Math]::Max($minLegacy,[Math]::Floor($avail*0.475))
+  if($legacyW -gt ($avail-240)){$legacyW=$avail-240}
+  $smallW=[int][Math]::Floor(($avail-$legacyW)/2)
+  $legacyW=$avail-2*$smallW
+  $diag.SetBounds($M,$y,$smallW,$hBtnSm)
+  $webButton.SetBounds(($M+$smallW+10),$y,$smallW,$hBtnSm)
+  $legacyButton.SetBounds(($M+2*($smallW+10)),$y,$legacyW,$hBtnSm)
+  # log card: fills remaining window height
+  $logTop=$y+$hBtnSm+12
+  $logTitleH=Measure-LineH $logTitle.Font
+  $logHead=$logTitleH+12
+  $minLogH=$logHead+58+10
+  $ch=$form.ClientSize.Height
+  $logH=[Math]::Max($minLogH,($ch-$logTop-16))
+  $logPanel.Location=New-Object Drawing.Point($M,$logTop);$logPanel.Size=New-Object Drawing.Size($cw,$logH)
+  $logTitle.SetBounds(14,7,200,$logTitleH)
+  $log.SetBounds(14,$logHead,($cw-28),($logH-$logHead-10))
+  # minimum window size from measured text (keeps every button label whole at any DPI)
+  $minBtn=0
+  foreach($b in @($lanButton,$directButton,$usbButton,$refreshButton,$test,$queue,$download,$wifiSettings)){
+   $need=(Measure-TextW $b.Text $b.Font)+18+6+30
+   if($need -gt $minBtn){$minBtn=$need}
+  }
+  $minCwRow=30+30+4*$minBtn
+  $minBottom=(Measure-TextW $diag.Text $diag.Font)+(Measure-TextW $webButton.Text $webButton.Font)+(Measure-TextW $legacyButton.Text $legacyButton.Font)+3*(16+6+30)+20
+  $minCwHead=68+(Measure-TextW $header.Text $header.Font)+24+$ghW+$M
+  $minCw=[int][Math]::Max(760,[Math]::Max($minCwRow,[Math]::Max($minBottom,$minCwHead)))
+  $minCh=$logTop+$minLogH+16
+  $script:minCw=$minCw;$script:minCh=$minCh
+  $bwnd=$form.Width-$form.ClientSize.Width;$bhnd=$form.Height-$form.ClientSize.Height
+  if($bwnd -lt 0){$bwnd=0};if($bhnd -lt 0){$bhnd=0}
+  $msW=$minCw+$bwnd;$msH=$minCh+$bhnd
+  if($form.MinimumSize.Width -ne $msW -or $form.MinimumSize.Height -ne $msH){
+   $form.MinimumSize=New-Object Drawing.Size($msW,$msH)
+  }
+  $laidW=$W;$laidH=$ch
+  $needW=[Math]::Max($W,$minCw);$needH=[Math]::Max($ch,$minCh)
+  if($needW -ne $W -or $needH -ne $ch){
+   $form.ClientSize=New-Object Drawing.Size($needW,$needH)
+  }
+  if($form.ClientSize.Width -ne $laidW -or $form.ClientSize.Height -ne $laidH){$script:layoutAgain=$true}
+ } catch {} finally {
+  $script:inLayout=$false
+  if($script:layoutAgain){$script:layoutAgain=$false;Update-Layout}
+ }
 }
 Update-Layout
+if($script:minCh -gt 0){
+ try{ $form.ClientSize=New-Object Drawing.Size([Math]::Max(880,$script:minCw),$script:minCh) }catch{}
+ Update-Layout
+}
+$script:layoutReady=$true
+$form.Add_Resize({if($script:layoutReady -and -not $script:inLayout){Update-Layout}})
+
 $buttons=@($lanButton,$directButton,$usbButton,$refreshButton,$save,$setup,$test,$queue,$download,$wifiSettings,$diag,$webButton,$legacyButton)
 $script:busy=$false;$script:target='';$script:lastMode='';$script:pendingMode='';$script:refreshBusy=$false
 $script:driverOK=$true
