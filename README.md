@@ -1,10 +1,10 @@
-# Brother 打印助手 · Brother PrinterSwitch v2.0
+# Brother 打印助手 · Brother PrinterSwitch v2.1
 
 Windows 小工具（PowerShell 5.1 + WinForms）：在 Brother DCP-T725DW 的 **LAN / Wi-Fi Direct / USB** 三种打印方式之间一键切换，自动配置两个 LPR 打印队列，并在切换成功后通知已打开的 Word 跟随新打印机。
 
 ## 下载
 
-- **v2.0 直接下载**：[`dist/Brother_PrinterSwitch_v2.0.exe`](https://github.com/ltj-github/Brother_PrinterSwitch/raw/main/dist/Brother_PrinterSwitch_v2.0.exe)
+- **v2.1 直接下载**：[`dist/Brother_PrinterSwitch_v2.1.exe`](https://github.com/ltj-github/Brother_PrinterSwitch/raw/main/dist/Brother_PrinterSwitch_v2.1.exe)
 - **Releases 页面**：<https://github.com/ltj-github/Brother_PrinterSwitch/releases>
 - **项目主页**：<https://github.com/ltj-github/Brother_PrinterSwitch>
 
@@ -12,7 +12,11 @@ Windows 小工具（PowerShell 5.1 + WinForms）：在 Brother DCP-T725DW 的 **
 >
 > **完整图文使用说明书**：[docs/使用说明.md](docs/使用说明.md)
 
-![主界面](docs/images/ui_v20.png)
+![主界面](docs/images/ui_v21.png)
+
+## v2.1 功能
+
+- **Word 推送防卡死（v2.1 新增）**：通知 Word 切换打印机改为独立子进程执行并带 4.5 秒硬超时——Word 若卡住等待本工具，超时即杀掉子进程断开等待，不会拖死工具或让 Word 一直无响应。推送前先等系统默认变更广播结算 0.7 秒，再检查 Word 进程：未运行直接跳过；`Responding=False` 最多等 2.5 秒仍无响应则跳过；主窗口被禁用（Word 正显示打印/保存等模态对话框）则跳过；不再先读取旧的 `ActivePrinter`（旧队列可能已不可达），直接设置后回读确认；COM 调用移出后台 STA 线程（全部用 MTA runspace + 子进程）。日志会写明跳过原因（`no-word` / `word-busy` / `word-modal` / `timeout`）。
 
 ## v2.0 功能
 
@@ -42,9 +46,9 @@ Windows 小工具（PowerShell 5.1 + WinForms）：在 Brother DCP-T725DW 的 **
 PrinterSwitch.ps1          主程序（PowerShell 5.1 + WinForms）
 build.py                   纯 Python 打包脚本（生成 x64 启动器并嵌入压缩后的脚本）
 README.md                  GitHub 项目说明
-README_V2.0.txt            版本说明
+README_V2.1.txt            版本说明
 docs/                      图文使用说明书与界面截图
-dist/                      打包输出：Brother_PrinterSwitch_v2.0.exe
+dist/                      打包输出：Brother_PrinterSwitch_v2.1.exe
 backup_v1.7_2026-12-17/    历史备份（不纳入 git）
 ```
 
@@ -56,7 +60,7 @@ backup_v1.7_2026-12-17/    历史备份（不纳入 git）
 python build.py
 ```
 
-输出：`dist\Brother_PrinterSwitch_v2.0.exe`。
+输出：`dist\Brother_PrinterSwitch_v2.1.exe`。
 
 打包原理：`build.py` 手写 x64 启动器（MZ/PE、导入表、资源节），把 `PrinterSwitch.ps1` 以 UTF-8 读取、gzip 压缩、base64 编码后写入 exe 的 `.data` 节（前后标记 `@@BTWLAN-BEGIN@@` / `@@BTWLAN-END@@`）。图标/清单/版本资源母本依次查找：本机 v1.5 路径 → `dist\` 当前版本 → 根目录或备份目录中的历史 exe。
 

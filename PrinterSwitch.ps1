@@ -154,6 +154,7 @@ using System.Text;
 using System.Collections.Generic;
 using System.Net.NetworkInformation;
 public static class Btwlan {
+ [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr h);
  [DllImport("wlanapi.dll")] static extern uint WlanOpenHandle(uint v,IntPtr r,out uint n,out IntPtr h);
  [DllImport("wlanapi.dll")] static extern uint WlanEnumInterfaces(IntPtr h,IntPtr r,out IntPtr p);
  [DllImport("wlanapi.dll")] static extern uint WlanScan(IntPtr h,ref Guid g,IntPtr ssid,IntPtr ie,IntPtr reserved);
@@ -549,6 +550,7 @@ try {
 } catch { return [pscustomobject]@{OK=$false;Mode='';Assess=$null;Links=@();Default='';Legacy=-1;Error=$_.Exception.Message} }
 '@
 $wordPushBody=@'
+function R([string]$reason,[string]$err=''){ return [pscustomobject]@{OK=$true;Queue=$queue;DefaultConfirmed=$confirmed;Default=$def;Attached=$false;Changed=$false;After='';Skipped=$true;Reason=$reason;Error=$err} }
 try {
  $clock=[Diagnostics.Stopwatch]::StartNew()
  $def=''
@@ -558,19 +560,65 @@ try {
   Start-Sleep -Milliseconds 150
  }
  $confirmed=($def -eq $queue)
- $attached=$false;$changed=$false;$before='';$after='';$err=''
- for($i=0;$i -lt 3;$i++){
-  try {
-   $w=[Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application')
-   $attached=$true
-   $before=[string]$w.ActivePrinter
-   if($before -ne $queue){ $w.ActivePrinter=$queue; $changed=$true }
-   $after=[string]$w.ActivePrinter
-   $err=''
-   break
-  } catch { $err=$_.Exception.Message; Start-Sleep -Milliseconds 300 }
+ # 1) 先让系统默认打印机变更的广播结算，避免与 Word 自身的打印机刷新撞车
+ Start-Sleep -Milliseconds 700
+ # 2) 没有运行中的 Word：直接跳过，不碰 COM
+ $wp=@(Get-Process -Name WINWORD -ErrorAction SilentlyContinue)
+ if($wp.Count -eq 0){ return (R 'no-word') }
+ # 3) Word 正在忙 / 卡顿：最多等 2.5 秒恢复，仍无响应则跳过，绝不向无响应的 Word 发 COM 调用
+ $busy=$false
+ foreach($p in $wp){ try{ if(-not $p.Responding){$busy=$true} }catch{} }
+ $wclock=[Diagnostics.Stopwatch]::StartNew()
+ while($busy -and $wclock.Elapsed.TotalMilliseconds -lt 2500){
+  Start-Sleep -Milliseconds 250
+  $busy=$false
+  foreach($p in @(Get-Process -Name WINWORD -ErrorAction SilentlyContinue)){ try{ if(-not $p.Responding){$busy=$true} }catch{} }
  }
- return [pscustomobject]@{OK=$true;Queue=$queue;DefaultConfirmed=$confirmed;Default=$def;Attached=$attached;Changed=$changed;Before=$before;After=$after;Error=$err}
+ if($busy){ return (R 'word-busy') }
+ # 4) Word 主窗口被禁用说明正显示模态对话框（打印/保存/提示框）：跳过，避免 COM 调用被模态循环吞掉
+ $modal=$false
+ try {
+  foreach($p in @(Get-Process -Name WINWORD -ErrorAction SilentlyContinue)){
+   $h=$p.MainWindowHandle
+   if($h -ne [IntPtr]::Zero){ try{ if(-not [Btwlan]::IsWindowEnabled($h)){ $modal=$true } }catch{} }
+  }
+ } catch {}
+ if($modal){ return (R 'word-modal') }
+ # 5) 把 COM 调用放进独立子进程并设置硬超时：即使 Word 卡住等待本进程，超时后杀掉子进程即可断开等待，不会拖死本工具
+ $outFile=Join-Path $env:TEMP ('btw_word_'+[guid]::NewGuid().ToString('N')+'.txt')
+ $qLit=([string]$queue).Replace("'","''")
+ $oLit=$outFile.Replace("'","''")
+ $helper=@(
+  "`$ErrorActionPreference='Stop'"
+  "`$o=[ordered]@{OK=`$false;Attached=`$false;Changed=`$false;After='';Error=''}"
+  "try{"
+  " `$w=[Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application')"
+  " `$o.Attached=`$true"
+  " try{ `$w.ActivePrinter='$qLit'; `$o.Changed=`$true }catch{ `$o.Error=[string]`$_.Exception.Message }"
+  " try{ `$o.After=[string]`$w.ActivePrinter }catch{}"
+  " try{ [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject(`$w) }catch{}"
+  " `$o.OK=`$true"
+  "}catch{ `$o.Error=[string]`$_.Exception.Message }"
+  "try{ [IO.File]::WriteAllText('$oLit',((`$o.GetEnumerator() | ForEach-Object { `$_.Key+'='+`$_.Value }) -join [char]10),(New-Object Text.UTF8Encoding(`$false))) }catch{}"
+ ) -join "`r`n"
+ $enc=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($helper))
+ $psi=New-Object Diagnostics.ProcessStartInfo
+ $psi.FileName=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+ $psi.Arguments='-NoProfile -NonInteractive -STA -WindowStyle Hidden -EncodedCommand '+$enc
+ $psi.UseShellExecute=$false;$psi.CreateNoWindow=$true
+ $proc=[Diagnostics.Process]::Start($psi)
+ $finished=$proc.WaitForExit(4500)
+ if(-not $finished){
+  try{$proc.Kill()}catch{}
+  try{Remove-Item -LiteralPath $outFile -Force -ErrorAction SilentlyContinue}catch{}
+  return (R 'timeout' 'Word 未在 4.5 秒内响应切换请求')
+ }
+ $txt=''
+ try{ if(Test-Path -LiteralPath $outFile){ $txt=[IO.File]::ReadAllText($outFile,[Text.Encoding]::UTF8); Remove-Item -LiteralPath $outFile -Force -ErrorAction SilentlyContinue } }catch{}
+ $map=@{}
+ foreach($ln in ($txt -split "`r?`n")){ $i=$ln.IndexOf('='); if($i -gt 0){ $map[$ln.Substring(0,$i)]=$ln.Substring($i+1) } }
+ $attached=($map['Attached'] -eq 'True')
+ return [pscustomobject]@{OK=$true;Queue=$queue;DefaultConfirmed=$confirmed;Default=$def;Attached=$attached;Changed=($map['Changed'] -eq 'True');After=[string]$map['After'];Skipped=$false;Reason='';Error=[string]$map['Error']}
 } catch { return [pscustomobject]@{OK=$false;Queue=$queue;Error=$_.Exception.Message} }
 '@
 $usbBody=@'
@@ -674,7 +722,7 @@ try {
 $diagBody=@'
 try {
  try { Import-Module PrintManagement,CimCmdlets,NetTCPIP -ErrorAction SilentlyContinue } catch {}
- $report=@('Brother V2.0',(Get-Date).ToString(),($cfg -join ' | '))
+ $report=@('Brother V2.1',(Get-Date).ToString(),($cfg -join ' | '))
  try { $report+= (Get-Printer | Format-Table Name,DriverName,PortName -AutoSize | Out-String) } catch { $report+=('Get-Printer 失败：'+$_.Exception.Message) }
  try { $report+= (Get-PrinterDriver | Where-Object {$_.Name -like '*Brother*'} | Format-Table Name | Out-String) } catch {}
  try { $report+= (Test-NetConnection $cfg[0] -Port 515 -WarningAction SilentlyContinue | Format-List * | Out-String) } catch { $report+=('Test-NetConnection 失败：'+$_.Exception.Message) }
@@ -781,8 +829,8 @@ function Start-Bg([string]$kind,[string]$paramDecl,[string]$body,[object[]]$argL
  if($script:bgTask){return $false}
  try{
   $script:bgKind=$kind
-  $apt='MTA';if($kind -eq 'wordpush'){$apt='STA'}
-  $script:bgTask=Start-Task $paramDecl $body $argList $apt
+  # wordpush 的 COM 调用已移到独立子进程（带硬超时），这里全部用 MTA 即可
+  $script:bgTask=Start-Task $paramDecl $body $argList 'MTA'
   $bgTimer.Start()
   return $true
  }catch{
@@ -932,11 +980,22 @@ function Handle-BgResult([string]$kind,$res,[string]$err){
   }
   'wordpush' {
    if($res -and $res.OK){
+    if($res.Skipped){
+     switch([string]$res.Reason){
+      'no-word' { Write-Log '未找到运行中的 Word，跳过推送；重开 Word 即可读取新默认。' }
+      'word-busy' { Write-Log 'Word 当前无响应，已跳过推送（不向其发送 COM 调用）；系统默认打印机已切换，待 Word 恢复后重开或手动选择打印机即可。' }
+      'word-modal' { Write-Log 'Word 正在显示对话框，已跳过推送；关闭对话框后重开 Word 或手动选择打印机即可。' }
+      'timeout' { Write-Log 'Word 未在 4.5 秒内响应切换请求，已中止本次推送（不影响系统默认）；若 Word 仍无响应请关闭重开。' }
+      default { Write-Log ('已跳过 Word 推送（'+[string]$res.Reason+'）。') }
+     }
+     return
+    }
     $suffix='';if($res.Error){$suffix='（'+$res.Error+'）'}
     if($res.Attached){
-     Write-Log ('已通知 Word：ActivePrinter '+$res.Before+' → '+$res.After+'；系统默认已确认='+$res.DefaultConfirmed)
+     $how=if($res.Changed){'ActivePrinter 已切换为 '+$res.After}else{'ActivePrinter 已是 '+$res.After+'，无需切换'}
+     Write-Log ('已通知 Word：'+$how+'；系统默认已确认='+$res.DefaultConfirmed)
     } else {
-     Write-Log ('未找到运行中的 Word，跳过推送，重开 Word 即可读取新默认'+$suffix)
+     Write-Log ('未能连接运行中的 Word，跳过推送，重开 Word 即可读取新默认'+$suffix)
     }
    } else {
     $m='无结果';if($res -and $res.Error){$m=[string]$res.Error}
@@ -989,7 +1048,7 @@ function Handle-BgResult([string]$kind,$res,[string]$err){
 }
 # ---------------------------------------------------------------- form ------
 $form=New-Object Windows.Forms.Form
-$form.Text='Brother 打印助手  |  v2.0'
+$form.Text='Brother 打印助手  |  v2.1'
 $form.StartPosition='CenterScreen'
 $form.FormBorderStyle='Sizable';$form.MaximizeBox=$true;$form.MinimizeBox=$true
 $form.AutoScaleMode='None'
@@ -1117,7 +1176,7 @@ $ghi=Get-GhIcon 18 'ink';if($ghi){$ghLink.Image=$ghi}
 $ghLink.Add_Click({try{Start-Process $ghUrl}catch{}})
 $form.Controls.Add($ghLink)
 $ver=New-Object RoundPanel
-$ver.Radius=10;$ver.DrawBorder=$false;$ver.BackColor=[Drawing.Color]::FromArgb(232,241,252);$ver.ForeColor=$blue;$ver.CenterText='V2.0'
+$ver.Radius=10;$ver.DrawBorder=$false;$ver.BackColor=[Drawing.Color]::FromArgb(232,241,252);$ver.ForeColor=$blue;$ver.CenterText='V2.1'
 $ver.Font=New-Object Drawing.Font('Microsoft YaHei UI',9,[Drawing.FontStyle]::Bold)
 $form.Controls.Add($ver)
 # ---- status card ----
@@ -1261,7 +1320,7 @@ function Update-Layout([bool]$initial=$false){
   $ghW=[Math]::Max(172,((Measure-TextW $ghLink.Text $ghLink.Font)+18+6+30))
   $ghH=[Math]::Max(32,((Measure-LineH $ghLink.Font)+12))
   $ghLink.Location=New-Object Drawing.Point(($W-$M-$ghW),12);$ghLink.Size=New-Object Drawing.Size($ghW,$ghH)
-  $verW=[Math]::Max(54,((Measure-TextW 'V2.0' $ver.Font)+22))
+  $verW=[Math]::Max(54,((Measure-TextW 'V2.1' $ver.Font)+22))
   $ver.Location=New-Object Drawing.Point(($W-$M-$verW),(12+$ghH+6));$ver.Size=New-Object Drawing.Size($verW,22)
   # status card (auto height: never clips wrapped text)
   $leftW=$cw-256;if($leftW -lt 220){$leftW=220}
