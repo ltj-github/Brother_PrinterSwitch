@@ -1,10 +1,10 @@
-# Brother 打印助手 · Brother PrinterSwitch v1.8
+# Brother 打印助手 · Brother PrinterSwitch v1.9
 
 Windows 小工具（PowerShell 5.1 + WinForms）：在 Brother DCP-T725DW 的 **LAN / Wi-Fi Direct / USB** 三种打印方式之间一键切换，自动配置两个 LPR 打印队列，并在切换成功后通知已打开的 Word 跟随新打印机。
 
 ## 下载
 
-- **v1.8 直接下载**：[`dist/Brother_PrinterSwitch_v1.8.exe`](https://github.com/ltj-github/Brother_PrinterSwitch/raw/main/dist/Brother_PrinterSwitch_v1.8.exe)
+- **v1.9 直接下载**：[`dist/Brother_PrinterSwitch_v1.9.exe`](https://github.com/ltj-github/Brother_PrinterSwitch/raw/main/dist/Brother_PrinterSwitch_v1.9.exe)
 - **Releases 页面**：<https://github.com/ltj-github/Brother_PrinterSwitch/releases>
 - **项目主页**：<https://github.com/ltj-github/Brother_PrinterSwitch>
 
@@ -12,10 +12,13 @@ Windows 小工具（PowerShell 5.1 + WinForms）：在 Brother DCP-T725DW 的 **
 >
 > **完整图文使用说明书**：[docs/使用说明.md](docs/使用说明.md)
 
-![主界面](docs/images/ui_v18.png)
+![主界面](docs/images/ui_v19.png)
 
-## v1.8 功能
+## v1.9 功能
 
+- **抗锯齿界面（v1.9 新增）**：自绘圆角面板与圆角按钮（GDI+ `AntiAlias` + `HighQuality` 像素偏移），替代旧版 1-bit 区域裁剪；全部文字改用 GDI+ `DrawString`（`AntiAliasGridFit`）渲染，边框与文字不再锯齿。
+- **状态卡片与步骤指示（v1.9 新增）**：状态徽章按连接类型着色（蓝 LAN / 青 Direct / 紫 USB / 灰 未连接）；右侧三步进度（连接 → 验证 → 设默认）随任务高亮、完成变绿；「取消连接」按钮内嵌于状态卡片。
+- **可折叠高级设置（v1.9 新增）**：网络配置（IP、Wi-Fi 名、无线接口、保存设置、自动配置）默认收起，点击「高级设置」标题条展开/收起，窗口高度随之变化，日常使用只看到核心操作。
 - **界面与图标**：各按钮配 Segoe MDL2 Assets 图标（Wi-Fi、USB、刷新、保存、设置、打印、列表、下载、复制、网页、电源）；顶部显示版本号与「GitHub 项目与下载」链接；移除旧版状态提示文案。
 - **一键切换**：切换 LAN / Wi-Fi Direct / USB 有线；连接与打印通道验证在后台执行，窗口保持响应，状态与日志实时更新。
 - **自动配置队列**：创建/复用 `Brother T725DW-LAN`（192.168.10.112）与 `Brother T725DW-Direct`（192.168.118.1），LPR 队列 `BINARY_P1` / TCP 515。
@@ -36,8 +39,9 @@ Windows 小工具（PowerShell 5.1 + WinForms）：在 Brother DCP-T725DW 的 **
 PrinterSwitch.ps1          主程序（PowerShell 5.1 + WinForms）
 build.py                   纯 Python 打包脚本（生成 x64 启动器并嵌入压缩后的脚本）
 README.md                  GitHub 项目说明
-README_V1.8.txt            版本说明
-dist/                      打包输出：Brother_PrinterSwitch_v1.8.exe
+README_V1.9.txt            版本说明
+docs/                      图文使用说明书与界面截图
+dist/                      打包输出：Brother_PrinterSwitch_v1.9.exe
 backup_v1.7_2026-12-17/    历史备份（不纳入 git）
 ```
 
@@ -49,9 +53,9 @@ backup_v1.7_2026-12-17/    历史备份（不纳入 git）
 python build.py
 ```
 
-输出：`dist\Brother_PrinterSwitch_v1.8.exe`。
+输出：`dist\Brother_PrinterSwitch_v1.9.exe`。
 
-打包原理：`build.py` 手写 x64 启动器（MZ/PE、导入表、资源节），把 `PrinterSwitch.ps1` 以 UTF-8 读取、gzip 压缩、base64 编码后写入 exe 的 `.data` 节（前后标记 `@@BTWLAN-BEGIN@@` / `@@BTWLAN-END@@`）。图标/清单/版本资源母本依次查找：本机 v1.5 路径 → `dist\` 当前版本 → `dist\` 或根目录的 v1.7 exe。
+打包原理：`build.py` 手写 x64 启动器（MZ/PE、导入表、资源节），把 `PrinterSwitch.ps1` 以 UTF-8 读取、gzip 压缩、base64 编码后写入 exe 的 `.data` 节（前后标记 `@@BTWLAN-BEGIN@@` / `@@BTWLAN-END@@`）。图标/清单/版本资源母本依次查找：本机 v1.5 路径 → `dist\` 当前版本 → 根目录或备份目录中的历史 exe。
 
 ## 默认配置
 
@@ -61,7 +65,7 @@ python build.py
 - LAN Wi-Fi `1117`，Direct Wi-Fi `DIRECT-ACDCP-T725DW_BRf6d0`，无线接口 `WLAN`
 - 打印队列 `Brother T725DW-LAN` / `Brother T725DW-Direct`，LPR 队列 `BINARY_P1`，TCP 515
 
-可在界面「网络配置」中修改并保存（写入 `%LOCALAPPDATA%\BrotherPrinterSwitchEXE\config.json`）。
+可在界面「高级设置 → 网络配置」中修改并保存（写入 `%LOCALAPPDATA%\BrotherPrinterSwitchEXE\config.json`）。
 
 ## 说明与边界
 

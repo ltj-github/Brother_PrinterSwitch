@@ -5,6 +5,129 @@ Add-Type -AssemblyName System.Drawing
 # Hidden PowerShell has no console; netsh then emits UTF-8 while the console decoder defaults to the OEM code page.
 # Force UTF-8 so any netsh fallback output is decoded correctly instead of turning into mojibake.
 try {[Console]::OutputEncoding=New-Object System.Text.UTF8Encoding($false)} catch {}
+# Anti-aliased rounded controls: Region clipping is 1-bit (jagged); these paint with GDI+ smoothing instead.
+try {
+Add-Type -ReferencedAssemblies 'System.Windows.Forms','System.Drawing' -TypeDefinition @'
+using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Windows.Forms;
+public class RoundPanel : Panel {
+ public int Radius = 10;
+ public Color BorderColor = Color.FromArgb(226,232,240);
+ public bool DrawBorder = true;
+ public string CenterText = "";
+ public RoundPanel(){
+  SetStyle(ControlStyles.AllPaintingInWmPaint|ControlStyles.OptimizedDoubleBuffer|ControlStyles.UserPaint|ControlStyles.ResizeRedraw, true);
+ }
+ static GraphicsPath MakePath(RectangleF r,float rad){
+  float d=rad*2f; var p=new GraphicsPath();
+  p.AddArc(r.X,r.Y,d,d,180,90);
+  p.AddArc(r.Right-d,r.Y,d,d,270,90);
+  p.AddArc(r.Right-d,r.Bottom-d,d,d,0,90);
+  p.AddArc(r.X,r.Bottom-d,d,d,90,90);
+  p.CloseFigure(); return p;
+ }
+ protected override void OnPaint(PaintEventArgs e){
+  var g=e.Graphics;
+  g.SmoothingMode=SmoothingMode.AntiAlias; g.PixelOffsetMode=PixelOffsetMode.HighQuality;
+  Color outer=(Parent!=null)?Parent.BackColor:BackColor;
+  using(var ob=new SolidBrush(outer)) g.FillRectangle(ob,ClientRectangle);
+  float rad=Math.Min((float)Radius,Math.Min(Width,Height)/2f);
+  using(var path=MakePath(new RectangleF(0.5f,0.5f,Width-1f,Height-1f),rad))
+  using(var b=new SolidBrush(BackColor)){
+   g.FillPath(b,path);
+   if(DrawBorder){ using(var pen=new Pen(BorderColor,1f)) g.DrawPath(pen,path); }
+  }
+  if(CenterText.Length>0){
+   g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+   using(var sf=new StringFormat()){ sf.Alignment=StringAlignment.Center; sf.LineAlignment=StringAlignment.Center;
+    using(var tb=new SolidBrush(ForeColor)) g.DrawString(CenterText,Font,tb,new RectangleF(0,0,Width,Height),sf);
+   }
+  }
+  base.OnPaint(e);
+ }
+}
+public class RoundButton : Button {
+ public int Radius = 6;
+ public Color BorderColor = Color.FromArgb(208,219,232);
+ public bool ShowBorder = true;
+ public bool LeftAlign = false;
+ bool hover=false;
+ public RoundButton(){
+  SetStyle(ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint|ControlStyles.OptimizedDoubleBuffer|ControlStyles.ResizeRedraw, true);
+  FlatStyle=FlatStyle.Flat; FlatAppearance.BorderSize=0;
+ }
+ protected override void OnMouseEnter(EventArgs e){ hover=true; Invalidate(); base.OnMouseEnter(e); }
+ protected override void OnMouseLeave(EventArgs e){ hover=false; Invalidate(); base.OnMouseLeave(e); }
+ static GraphicsPath MakePath(RectangleF r,float rad){
+  float d=rad*2f; var p=new GraphicsPath();
+  p.AddArc(r.X,r.Y,d,d,180,90);
+  p.AddArc(r.Right-d,r.Y,d,d,270,90);
+  p.AddArc(r.Right-d,r.Bottom-d,d,d,0,90);
+  p.AddArc(r.X,r.Bottom-d,d,d,90,90);
+  p.CloseFigure(); return p;
+ }
+ static Color Shift(Color c,int delta){
+  int rr=Math.Max(0,Math.Min(255,c.R+delta)); int gg=Math.Max(0,Math.Min(255,c.G+delta)); int bb=Math.Max(0,Math.Min(255,c.B+delta));
+  return Color.FromArgb(rr,gg,bb);
+ }
+ protected override void OnPaint(PaintEventArgs pevent){
+  var g=pevent.Graphics;
+  g.SmoothingMode=SmoothingMode.AntiAlias; g.PixelOffsetMode=PixelOffsetMode.HighQuality;
+  Color outer=(Parent!=null)?Parent.BackColor:BackColor;
+  using(var ob=new SolidBrush(outer)) g.FillRectangle(ob,ClientRectangle);
+  Color fill=Enabled?BackColor:Color.FromArgb(238,242,247);
+  if(Enabled && hover) fill=Shift(fill,-10);
+  float rad=Math.Min((float)Radius,Math.Min(Width,Height)/2f);
+  using(var path=MakePath(new RectangleF(0.5f,0.5f,Width-1f,Height-1f),rad))
+  using(var b=new SolidBrush(fill)){
+   g.FillPath(b,path);
+   if(ShowBorder){ using(var pen=new Pen(Enabled?BorderColor:Color.FromArgb(226,232,240),1f)) g.DrawPath(pen,path); }
+  }
+  Color fg=Enabled?ForeColor:Color.FromArgb(148,163,184);
+  g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+  Image img=Image;
+  float tw=0f;
+  using(var mf=new StringFormat()){ mf.FormatFlags=StringFormatFlags.NoWrap; tw=g.MeasureString(Text,Font,2000,mf).Width; }
+  int iw=img!=null?img.Width:0; int ih=img!=null?img.Height:0;
+  int gap=(img!=null&&Text.Length>0)?6:0;
+  int total=iw+gap+(int)Math.Ceiling(tw);
+  int x=LeftAlign?12:Math.Max(6,(Width-total)/2);
+  if(img!=null){ g.InterpolationMode=InterpolationMode.HighQualityBicubic; g.DrawImage(img,x,(Height-ih)/2,iw,ih); x+=iw+gap; }
+  using(var sf=new StringFormat()){
+   sf.Alignment=StringAlignment.Near; sf.LineAlignment=StringAlignment.Center; sf.FormatFlags=StringFormatFlags.NoWrap; sf.Trimming=StringTrimming.EllipsisCharacter;
+   using(var tb=new SolidBrush(fg)) g.DrawString(Text,Font,tb,new RectangleF(x,0,Math.Max(10,Width-x-6),Height),sf);
+  }
+ }
+}
+public class AaaLabel : Label {
+ public AaaLabel(){
+  SetStyle(ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint|ControlStyles.OptimizedDoubleBuffer|ControlStyles.ResizeRedraw|ControlStyles.SupportsTransparentBackColor, true);
+  BackColor=Color.Transparent;
+ }
+ protected override void OnPaint(PaintEventArgs e){
+  var g=e.Graphics;
+  g.SmoothingMode=SmoothingMode.AntiAlias; g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit; g.PixelOffsetMode=PixelOffsetMode.HighQuality;
+  if(BackColor.A>0){ using(var b=new SolidBrush(BackColor)) g.FillRectangle(b,ClientRectangle); }
+  using(var sf=new StringFormat()){
+   switch(TextAlign){
+    case ContentAlignment.TopLeft: sf.Alignment=StringAlignment.Near; sf.LineAlignment=StringAlignment.Near; break;
+    case ContentAlignment.TopCenter: sf.Alignment=StringAlignment.Center; sf.LineAlignment=StringAlignment.Near; break;
+    case ContentAlignment.TopRight: sf.Alignment=StringAlignment.Far; sf.LineAlignment=StringAlignment.Near; break;
+    case ContentAlignment.MiddleLeft: sf.Alignment=StringAlignment.Near; sf.LineAlignment=StringAlignment.Center; break;
+    case ContentAlignment.MiddleCenter: sf.Alignment=StringAlignment.Center; sf.LineAlignment=StringAlignment.Center; break;
+    case ContentAlignment.MiddleRight: sf.Alignment=StringAlignment.Far; sf.LineAlignment=StringAlignment.Center; break;
+    case ContentAlignment.BottomLeft: sf.Alignment=StringAlignment.Near; sf.LineAlignment=StringAlignment.Far; break;
+    case ContentAlignment.BottomCenter: sf.Alignment=StringAlignment.Center; sf.LineAlignment=StringAlignment.Far; break;
+    default: sf.Alignment=StringAlignment.Far; sf.LineAlignment=StringAlignment.Far; break;
+   }
+   using(var br=new SolidBrush(ForeColor)) g.DrawString(Text,Font,br,new RectangleF(0,0,Width,Height),sf);
+  }
+ }
+}
+'@
+} catch {}
 $driver='Brother DCP-T725DW Printer'
 $names=@{LAN='Brother T725DW-LAN';Direct='Brother T725DW-Direct'}
 $cfgDir=Join-Path $env:LOCALAPPDATA 'BrotherPrinterSwitchEXE'
@@ -543,7 +666,7 @@ try {
 $diagBody=@'
 try {
  try { Import-Module PrintManagement,CimCmdlets,NetTCPIP -ErrorAction SilentlyContinue } catch {}
- $report=@('Brother V1.8',(Get-Date).ToString(),($cfg -join ' | '))
+ $report=@('Brother V1.9',(Get-Date).ToString(),($cfg -join ' | '))
  try { $report+= (Get-Printer | Format-Table Name,DriverName,PortName -AutoSize | Out-String) } catch { $report+=('Get-Printer 失败：'+$_.Exception.Message) }
  try { $report+= (Get-PrinterDriver | Where-Object {$_.Name -like '*Brother*'} | Format-Table Name | Out-String) } catch {}
  try { $report+= (Test-NetConnection $cfg[0] -Port 515 -WarningAction SilentlyContinue | Format-List * | Out-String) } catch { $report+=('Test-NetConnection 失败：'+$_.Exception.Message) }
@@ -603,7 +726,17 @@ function Start-WordPush([string]$q){
   }
  } catch { Write-Log ('Word 推送启动失败：'+$_.Exception.Message) }
 }
+function Update-ModeBadge([string]$mode){
+ try {
+  if($mode -eq 'LAN'){$modeBadge.CenterText='LAN';$modeBadge.BackColor=$blue}
+  elseif($mode -eq 'Direct'){$modeBadge.CenterText='Wi-Fi Direct';$modeBadge.BackColor=$teal}
+  elseif($mode -eq 'USB'){$modeBadge.CenterText='USB';$modeBadge.BackColor=$violet}
+  else{$modeBadge.CenterText='未连接';$modeBadge.BackColor=$slate}
+  $modeBadge.Invalidate()
+ } catch {}
+}
 function Set-ModeButtons([string]$mode){
+ Update-ModeBadge $mode
  foreach($pair in @(@($lanButton,'LAN',$icWifi),@($directButton,'Direct',$icWifi),@($usbButton,'USB',$icUsb))){
   $b=$pair[0];$m=$pair[1];$g=$pair[2]
   if($mode -eq $m){$b.BackColor=$blue;$b.ForeColor=[Drawing.Color]::White;$b.FlatAppearance.BorderSize=0;Set-Icon $b $g '#FFFFFF' 18}
@@ -662,7 +795,7 @@ function Drain-WorkerLog {
   $s=[string]$item
   if($s.StartsWith($sep+'STAGE'+$sep)){
    $parts=$s.Split([char]1)
-   if($parts.Count -ge 4){try{Status $parts[2] $parts[3] 'info'}catch{}}
+   if($parts.Count -ge 4){try{Status $parts[2] $parts[3] 'info';$st=[string]$parts[2];if($st -like '*验证打印通道*'){Update-Steps 2}elseif($st -like '*连接*'){Update-Steps 1}}catch{}}
   } else { Write-Log ('[后台] '+$s) }
   $n++
  }
@@ -710,9 +843,11 @@ function Finish-Switch([bool]$success,[string]$message='',$assessment=$null,[str
    }
    if($assessment){Show-Assessment $mode $assessment}
    Set-ModeButtons $mode
+   Update-Steps 3
    $script:lastMode=$mode
-  } catch {Status '连接已建立，但打印验证失败' $_.Exception.Message 'warn';Write-Log $_.Exception.Message}
+  } catch {Update-Steps 0;Status '连接已建立，但打印验证失败' $_.Exception.Message 'warn';Write-Log $_.Exception.Message}
  } else {
+  Update-Steps 0
   if($message){Status '无线连接未完成' $message 'bad';Write-Log $message}
   $script:lastMode=''
  }
@@ -721,6 +856,7 @@ function Finish-Switch([bool]$success,[string]$message='',$assessment=$null,[str
 function Begin-Switch([string]$mode){
  if($script:busy){return}
  if(-not $script:driverOK){
+  Update-Steps 0
   Status '未安装 Brother 官方驱动' '切换已取消：请先安装官方驱动；当前打印机配置保持原样。' 'warn'
   Write-Log ('切换 '+$mode+' 被拦截：未安装官方驱动，未修改默认打印机或任何队列。')
   return
@@ -733,6 +869,7 @@ function Begin-Switch([string]$mode){
   $script:pendingMode=$mode
   Set-UIBusy $true
   $script:target=$q;$selected.Text='目标队列：'+$q
+  Update-Steps 1
   Status '正在后台搜索并连接 Wi-Fi…' ('目标 SSID：'+$ssid+'；最多 6 轮扫描/连接。窗口可继续响应，可随时取消。') 'info'
   Write-Log ('后台开始搜索并连接 '+$ssid)
   $script:logQueue=New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]'
@@ -754,8 +891,10 @@ function Handle-BgResult([string]$kind,$res,[string]$err){
     Write-Log $sd.Message
     Start-WordPush ([string]$res.Queue)
     Set-ModeButtons 'USB'
+    Update-Steps 3
     Status 'USB 打印队列已选择' '请确认 USB 线已连接，打印测试页可验证实际出纸。' 'ok'
    } else {
+    Update-Steps 0
     $msg=if($res -and $res.Error){[string]$res.Error}elseif($err){$err}else{'未找到 USB 队列。'}
     Status '操作需要处理' $msg 'bad';Write-Log $msg
    }
@@ -839,25 +978,33 @@ function Handle-BgResult([string]$kind,$res,[string]$err){
 }
 # ---------------------------------------------------------------- form ------
 $form=New-Object Windows.Forms.Form
-$form.Text='Brother 打印助手  |  v1.8'
-$form.StartPosition='CenterScreen';$form.ClientSize=New-Object Drawing.Size(820,725)
-$form.MinimumSize=New-Object Drawing.Size(836,764);$form.MaximizeBox=$false
+$form.Text='Brother 打印助手  |  v1.9'
+$form.StartPosition='CenterScreen';$form.ClientSize=New-Object Drawing.Size(860,520)
+$form.MinimumSize=New-Object Drawing.Size(876,560);$form.MaximizeBox=$false
 $form.FormBorderStyle='FixedSingle';$form.AutoScaleMode='Dpi'
 $form.BackColor=[Drawing.Color]::FromArgb(241,245,250);$form.Font=New-Object Drawing.Font('Microsoft YaHei UI',10)
 $ink=[Drawing.Color]::FromArgb(28,45,70);$muted=[Drawing.Color]::FromArgb(85,101,124);$blue=[Drawing.Color]::FromArgb(30,99,181)
+$teal=[Drawing.Color]::FromArgb(13,120,112);$violet=[Drawing.Color]::FromArgb(109,40,217);$green=[Drawing.Color]::FromArgb(18,150,110);$slate=[Drawing.Color]::FromArgb(100,116,139)
+function Set-Round($ctrl,[int]$r=10){
+ try {
+  $d=$r*2;$w=$ctrl.Width;$h=$ctrl.Height
+  $gp=New-Object Drawing.Drawing2D.GraphicsPath
+  $gp.AddArc(0,0,$d,$d,180,90);$gp.AddArc(($w-$d),0,$d,$d,270,90);$gp.AddArc(($w-$d),($h-$d),$d,$d,0,90);$gp.AddArc(0,($h-$d),$d,$d,90,90);$gp.CloseFigure()
+  $ctrl.Region=New-Object Drawing.Region($gp)
+ } catch {}
+}
 function Label($parent,[string]$txt,[int]$x,[int]$y,[int]$w,[int]$h,[int]$size=10,[bool]$bold=$false){
- $l=New-Object Windows.Forms.Label;$l.Text=$txt;$l.Location=New-Object Drawing.Point($x,$y);$l.Size=New-Object Drawing.Size($w,$h);$l.ForeColor=$ink
+ $l=New-Object AaaLabel;$l.Text=$txt;$l.Location=New-Object Drawing.Point($x,$y);$l.Size=New-Object Drawing.Size($w,$h);$l.ForeColor=$ink
  $style=[Drawing.FontStyle]::Regular;if($bold){$style=[Drawing.FontStyle]::Bold}
  $l.Font=New-Object Drawing.Font('Microsoft YaHei UI',$size,$style);$parent.Controls.Add($l);return $l
 }
 function Panel($x,$y,$w,$h){
- $p=New-Object Windows.Forms.Panel;$p.Location=New-Object Drawing.Point($x,$y);$p.Size=New-Object Drawing.Size($w,$h);$p.BackColor=[Drawing.Color]::White;$form.Controls.Add($p);return $p
+ $p=New-Object RoundPanel;$p.Location=New-Object Drawing.Point($x,$y);$p.Size=New-Object Drawing.Size($w,$h);$p.BackColor=[Drawing.Color]::White;$form.Controls.Add($p);return $p
 }
 function Button($parent,$txt,$x,$y,$w,$h,$primary=$false){
- $b=New-Object Windows.Forms.Button;$b.Text=$txt;$b.Location=New-Object Drawing.Point($x,$y);$b.Size=New-Object Drawing.Size($w,$h)
- $b.FlatStyle='Flat';$b.FlatAppearance.BorderSize=1;$b.FlatAppearance.BorderColor=[Drawing.Color]::FromArgb(208,219,232)
+ $b=New-Object RoundButton;$b.Text=$txt;$b.Location=New-Object Drawing.Point($x,$y);$b.Size=New-Object Drawing.Size($w,$h)
  $b.ForeColor=$ink;$b.BackColor=[Drawing.Color]::FromArgb(246,249,253)
- if($primary){$b.BackColor=$blue;$b.ForeColor=[Drawing.Color]::White;$b.FlatAppearance.BorderSize=0}
+ if($primary){$b.BackColor=$blue;$b.ForeColor=[Drawing.Color]::White;$b.ShowBorder=$false}
  $b.Cursor=[Windows.Forms.Cursors]::Hand;$parent.Controls.Add($b);return $b
 }
 $icWifi=[string][char]0xE701;$icUsb=[string][char]0xE88E;$icRefresh=[string][char]0xE72C;$icSave=[string][char]0xE74E
@@ -870,79 +1017,147 @@ function Get-Icon([string]$glyph,[string]$hex,[int]$px=16){
  $key=$glyph+'|'+$hex+'|'+$px
  if($script:iconCache.ContainsKey($key)){return $script:iconCache[$key]}
  try {
-  $bmp=New-Object Drawing.Bitmap($px,$px)
-  $g=[Drawing.Graphics]::FromImage($bmp)
+  $big=New-Object Drawing.Bitmap(($px*4),($px*4))
+  $g=[Drawing.Graphics]::FromImage($big)
   $g.SmoothingMode='AntiAlias';$g.TextRenderingHint='AntiAliasGridFit';$g.Clear([Drawing.Color]::Transparent)
-  $f=New-Object Drawing.Font($script:iconFont,[float]($px*0.9),[Drawing.FontStyle]::Regular,[Drawing.GraphicsUnit]::Pixel)
+  $f=New-Object Drawing.Font($script:iconFont,[float]($px*4*0.9),[Drawing.FontStyle]::Regular,[Drawing.GraphicsUnit]::Pixel)
   $br=New-Object Drawing.SolidBrush([Drawing.ColorTranslator]::FromHtml($hex))
   $sf=New-Object Drawing.StringFormat;$sf.Alignment='Center';$sf.LineAlignment='Center'
-  $g.DrawString($glyph,$f,$br,(New-Object Drawing.RectangleF(0,0,$px,$px)),$sf)
+  $g.DrawString($glyph,$f,$br,(New-Object Drawing.RectangleF(0,0,($px*4),($px*4))),$sf)
   $f.Dispose();$br.Dispose();$sf.Dispose();$g.Dispose()
+  $bmp=New-Object Drawing.Bitmap($px,$px)
+  $g2=[Drawing.Graphics]::FromImage($bmp)
+  $g2.InterpolationMode='HighQualityBicubic';$g2.PixelOffsetMode='HighQuality';$g2.SmoothingMode='HighQuality';$g2.Clear([Drawing.Color]::Transparent)
+  $g2.DrawImage($big,(New-Object Drawing.Rectangle(0,0,$px,$px)),(New-Object Drawing.Rectangle(0,0,($px*4),($px*4))),[Drawing.GraphicsUnit]::Pixel)
+  $g2.Dispose();$big.Dispose()
   $script:iconCache[$key]=$bmp
   return $bmp
  } catch { return $null }
 }
 function Set-Icon($b,[string]$glyph,[string]$hex='#1C2D46',[int]$px=16){
  $img=Get-Icon $glyph $hex $px
- if($img){$b.Image=$img;$b.ImageAlign='MiddleLeft';$b.TextImageRelation='ImageBeforeText';$b.TextAlign='MiddleCenter';$b.Padding=New-Object Windows.Forms.Padding(2,0,0,0)}
+ if($img){$b.Image=$img}
 }
-$header=Label $form 'Brother 打印助手' 20 13 530 35 21 $true
-$sub=Label $form 'DCP-T725DW  ·  LAN / Wi-Fi Direct / USB  ·  主动扫描 / 自动重试' 23 53 565 23 10
+$brand=New-Object Windows.Forms.PictureBox
+$brand.Location=New-Object Drawing.Point(20,12);$brand.Size=New-Object Drawing.Size(40,40);$brand.BackColor=[Drawing.Color]::Transparent
+$brand.Add_Paint({param($s,$e) try{$g=$e.Graphics;$g.SmoothingMode='AntiAlias';$g.InterpolationMode='HighQualityBicubic';$g.PixelOffsetMode='HighQuality';$br=New-Object Drawing.SolidBrush($blue);$gp=New-Object Drawing.Drawing2D.GraphicsPath;$gp.AddArc(0,0,20,20,180,90);$gp.AddArc(20,0,20,20,270,90);$gp.AddArc(20,20,20,20,0,90);$gp.AddArc(0,20,20,20,90,90);$gp.CloseFigure();$g.FillPath($br,$gp);$img=Get-Icon ([string][char]0xE701) '#FFFFFF' 24;if($img){$g.DrawImage($img,8,8,24,24)};$br.Dispose();$gp.Dispose()}catch{}})
+$form.Controls.Add($brand)
+$header=Label $form 'Brother 打印助手' 68 11 430 34 20 $true
+$sub=Label $form 'DCP-T725DW  ·  LAN / Wi-Fi Direct / USB  ·  一键切换' 70 46 520 22 10
 $sub.ForeColor=$muted
-$ver=Label $form 'V1.8' 700 40 100 22 11 $true;$ver.ForeColor=$blue;$ver.TextAlign='MiddleRight'
+$ver=Label $form 'V1.9' 740 40 100 22 11 $true;$ver.ForeColor=$blue;$ver.TextAlign='MiddleRight'
 $ghUrl='https://github.com/ltj-github/Brother_PrinterSwitch'
-$ghLink=New-Object Windows.Forms.LinkLabel
-$ghLink.Text='GitHub 项目与下载 ↗';$ghLink.Location=New-Object Drawing.Point(600,14);$ghLink.Size=New-Object Drawing.Size(200,22);$ghLink.TextAlign='MiddleRight'
-$ghLink.Font=New-Object Drawing.Font('Microsoft YaHei UI',10);$ghLink.LinkColor=$blue;$ghLink.ActiveLinkColor=$blue;$ghLink.LinkBehavior='HoverUnderline';$form.Controls.Add($ghLink)
-$ghLink.Add_LinkClicked({try{Start-Process $ghUrl}catch{}})
-$p1=Panel 20 88 780 151
-$status=Label $p1 '正在读取当前连接…' 15 10 750 34 14 $true
-$details=Label $p1 '检测实际 Wi-Fi 与 TCP 515；连通不等于物理打印完成。' 15 49 750 68 10
+$ghLink=New-Object AaaLabel
+$ghLink.Text='GitHub 项目与下载 ↗';$ghLink.Location=New-Object Drawing.Point(640,14);$ghLink.Size=New-Object Drawing.Size(200,22);$ghLink.TextAlign='MiddleRight'
+$ghLink.Font=New-Object Drawing.Font('Microsoft YaHei UI',10,[Drawing.FontStyle]::Underline);$ghLink.ForeColor=$blue;$ghLink.Cursor=[Windows.Forms.Cursors]::Hand;$form.Controls.Add($ghLink)
+$ghLink.Add_Click({try{Start-Process $ghUrl}catch{}})
+$p1=Panel 20 80 820 118
+$modeBadge=New-Object RoundPanel
+$modeBadge.Radius=12;$modeBadge.DrawBorder=$false;$modeBadge.Location=New-Object Drawing.Point(16,12);$modeBadge.Size=New-Object Drawing.Size(92,24);$modeBadge.BackColor=$slate
+$modeBadge.CenterText='未连接';$modeBadge.ForeColor=[Drawing.Color]::White;$modeBadge.Font=New-Object Drawing.Font('Microsoft YaHei UI',9,[Drawing.FontStyle]::Bold)
+$p1.Controls.Add($modeBadge)
+$status=Label $p1 '正在读取当前连接…' 118 9 580 28 13 $true
+$selected=Label $p1 '已选择：未指定' 16 42 560 26 12 $true
+$details=Label $p1 '检测实际 Wi-Fi 与 TCP 515；连通不等于物理打印完成。' 16 72 556 38 9
 $details.ForeColor=$muted
-$selected=Label $p1 '已选择：未指定' 15 120 750 25 10 $true
-$cancelButton=Button $p1 '取消连接' 650 10 112 30
+$cancelButton=Button $p1 '取消连接' 714 10 92 28
 $cancelButton.BringToFront()
 $cancelButton.Enabled=$false
-$p2=Panel 20 250 780 105
-[void](Label $p2 '打印模式' 15 8 740 25 12 $true)
-$lanButton=Button $p2 '切换 LAN' 15 40 177 45 $true
-$directButton=Button $p2 '切换 Wi-Fi Direct' 205 40 177 45 $true
-$usbButton=Button $p2 'USB 有线' 395 40 177 45
-$refreshButton=Button $p2 '刷新检测' 585 40 177 45
+$stepPic=New-Object Windows.Forms.PictureBox
+$stepPic.Location=New-Object Drawing.Point(592,38);$stepPic.Size=New-Object Drawing.Size(212,58);$stepPic.BackColor=[Drawing.Color]::White
+$p1.Controls.Add($stepPic)
+$script:stepState=0
+$stepPic.Add_Paint({
+ param($s,$e)
+ try {
+  $g=$e.Graphics;$g.SmoothingMode='AntiAlias';$g.PixelOffsetMode='HighQuality';$g.TextRenderingHint='AntiAliasGridFit'
+  $st=[int]$script:stepState
+  $names=@('连接','验证','设默认')
+  $f=New-Object Drawing.Font('Microsoft YaHei UI',8,[Drawing.FontStyle]::Regular)
+  $fn=New-Object Drawing.Font('Microsoft YaHei UI',8,[Drawing.FontStyle]::Bold)
+  $sf=New-Object Drawing.StringFormat;$sf.Alignment='Center';$sf.LineAlignment='Center'
+  $bGreen=New-Object Drawing.SolidBrush($green);$bBlue=New-Object Drawing.SolidBrush($blue);$bGray=New-Object Drawing.SolidBrush([Drawing.Color]::FromArgb(203,213,225));$bTxt=New-Object Drawing.SolidBrush($muted);$bW=New-Object Drawing.SolidBrush([Drawing.Color]::White)
+  $pen=New-Object Drawing.Pen([Drawing.Color]::FromArgb(203,213,225),1.5)
+  for($i=0;$i -lt 3;$i++){
+   $cx=26+$i*78;$cy=14
+   $br=$bGray
+   if($st -eq 3){$br=$bGreen}
+   elseif($st -gt 0 -and ($i+1) -lt $st){$br=$bGreen}
+   elseif($st -gt 0 -and ($i+1) -eq $st){$br=$bBlue}
+   if($i -lt 2){$g.DrawLine($pen,($cx+12),$cy,($cx+66),$cy)}
+   $g.FillEllipse($br,($cx-10),($cy-10),20,20)
+   $g.DrawString(([string]($i+1)),$fn,$bW,(New-Object Drawing.RectangleF(($cx-10),($cy-10),20,20)),$sf)
+   $g.DrawString($names[$i],$f,$bTxt,(New-Object Drawing.RectangleF(($cx-28),($cy+12),56,16)),$sf)
+  }
+  $f.Dispose();$fn.Dispose();$sf.Dispose();$bGreen.Dispose();$bBlue.Dispose();$bGray.Dispose();$bTxt.Dispose();$bW.Dispose();$pen.Dispose()
+ } catch {}
+})
+$p2=Panel 20 208 820 94
+[void](Label $p2 '打印模式' 15 8 740 22 11 $true)
+$lanButton=Button $p2 '切换 LAN' 15 36 190 46 $true
+$directButton=Button $p2 '切换 Wi-Fi Direct' 215 36 190 46 $true
+$usbButton=Button $p2 'USB 有线' 415 36 190 46
+$refreshButton=Button $p2 '刷新检测' 615 36 190 46
 Set-Icon $usbButton $icUsb '#1C2D46' 18
 Set-Icon $refreshButton $icRefresh '#1C2D46' 18
 Set-ModeButtons ''
-$p3=Panel 20 366 780 174
-[void](Label $p3 '网络配置' 15 8 740 24 12 $true)
+$advToggle=New-Object RoundButton
+$advToggle.Location=New-Object Drawing.Point(20,310);$advToggle.Size=New-Object Drawing.Size(820,32)
+$advToggle.Radius=8;$advToggle.LeftAlign=$true;$advToggle.ShowBorder=$true;$advToggle.BorderColor=[Drawing.Color]::FromArgb(208,219,232)
+$advToggle.BackColor=[Drawing.Color]::White;$advToggle.ForeColor=$ink;$advToggle.Font=New-Object Drawing.Font('Microsoft YaHei UI',10,[Drawing.FontStyle]::Bold)
+$advToggle.Cursor=[Windows.Forms.Cursors]::Hand
+$form.Controls.Add($advToggle)
+$script:advOpen=$false
+$advToggle.Add_Click({$script:advOpen=-not [bool]$script:advOpen;Update-Layout})
+$p3=Panel 20 348 820 150
+[void](Label $p3 '网络配置' 15 8 740 22 11 $true)
 $labels=@('LAN IP','Direct IP','LAN Wi-Fi','Direct Wi-Fi','无线接口')
 $fields=@()
 for($i=0;$i -lt 5;$i++){
- $x=15;$y=40
- if($i -eq 1){$x=395};if($i -eq 2){$y=77};if($i -eq 3){$x=395;$y=77};if($i -eq 4){$y=114}
- [void](Label $p3 $labels[$i] $x ($y+3) 97 25 10)
- $t=New-Object Windows.Forms.TextBox;$t.Location=New-Object Drawing.Point(($x+99),$y);$t.Size=New-Object Drawing.Size(265,27);$t.Text=$cfg[$i];$t.BorderStyle='FixedSingle';$p3.Controls.Add($t);$fields+=$t
+ $x=15;$y=34
+ if($i -eq 1){$x=420};if($i -eq 2){$y=68};if($i -eq 3){$x=420;$y=68};if($i -eq 4){$y=102}
+ [void](Label $p3 $labels[$i] $x ($y+3) 97 24 10)
+ $t=New-Object Windows.Forms.TextBox;$t.Location=New-Object Drawing.Point(($x+99),$y);$t.Size=New-Object Drawing.Size(280,27);$t.Text=$cfg[$i];$t.BorderStyle='FixedSingle';$p3.Controls.Add($t);$fields+=$t
 }
-$save=Button $p3 '保存设置' 395 112 177 37
-$setup=Button $p3 '自动配置' 585 112 177 37 $true
+$save=Button $p3 '保存设置' 420 98 180 34
+$setup=Button $p3 '自动配置' 610 98 190 34 $true
 Set-Icon $save $icSave '#1C2D46' 16
 Set-Icon $setup $icGear '#FFFFFF' 16
-$p4=Panel 20 551 780 48
-$test=Button $p4 '打印测试页' 15 7 177 34
-$queue=Button $p4 '打开打印队列' 205 7 177 34
-$download=Button $p4 '官方驱动下载 ↗' 395 7 177 34
-$wifiSettings=Button $p4 'Windows Wi-Fi 设置' 585 7 177 34
+$p4=Panel 20 506 820 46
+$test=Button $p4 '打印测试页' 15 6 184 34
+$queue=Button $p4 '打开打印队列' 213 6 184 34
+$download=Button $p4 '官方驱动下载 ↗' 411 6 184 34
+$wifiSettings=Button $p4 'Windows Wi-Fi 设置' 609 6 184 34
 Set-Icon $test $icPrint '#1C2D46' 16
 Set-Icon $queue $icList '#1C2D46' 16
 Set-Icon $download $icDownload '#1C2D46' 16
 Set-Icon $wifiSettings $icWifi '#1C2D46' 16
-$diag=Button $form '复制诊断信息' 20 607 230 34
-$webButton=Button $form '打开打印机网页' 260 607 230 34
-$legacyButton=Button $form '关闭 Windows 自动管理默认' 500 607 300 34
+$diag=Button $form '复制诊断信息' 20 560 210 34
+$webButton=Button $form '打开打印机网页' 240 560 210 34
+$legacyButton=Button $form '关闭 Windows 自动管理默认' 460 560 380 34
 Set-Icon $diag $icCopy '#1C2D46' 16
 Set-Icon $webButton $icGlobe '#1C2D46' 16
 Set-Icon $legacyButton $icPower '#1C2D46' 16
 Update-LegacyButton -1
-$log=New-Object Windows.Forms.TextBox;$log.Location=New-Object Drawing.Point(20,650);$log.Size=New-Object Drawing.Size(780,54);$log.Multiline=$true;$log.ReadOnly=$true;$log.ScrollBars='Vertical';$log.BackColor=[Drawing.Color]::White;$log.ForeColor=$muted;$log.BorderStyle='None';$form.Controls.Add($log)
+$log=New-Object Windows.Forms.TextBox;$log.Location=New-Object Drawing.Point(20,602);$log.Size=New-Object Drawing.Size(820,58);$log.Multiline=$true;$log.ReadOnly=$true;$log.ScrollBars='Vertical';$log.BackColor=[Drawing.Color]::White;$log.ForeColor=$muted;$log.BorderStyle='None';$log.Font=New-Object Drawing.Font('Consolas',9);$form.Controls.Add($log)
+function Update-Steps([int]$st){
+ $script:stepState=$st
+ try{$stepPic.Invalidate()}catch{}
+}
+function Update-Layout {
+ $open=[bool]$script:advOpen
+ try {
+  $p3.Visible=$open
+  if($open){$advToggle.Text='－  高级设置：网络配置 / 自动配置（点击收起）';$y=506}
+  else{$advToggle.Text='＋  高级设置：网络配置 / 自动配置（点击展开）';$y=350}
+  $p4.Top=$y
+  $by=$y+46+8
+  $diag.Top=$by;$webButton.Top=$by;$legacyButton.Top=$by
+  $log.Top=$by+34+8
+  $form.ClientSize=New-Object Drawing.Size(860,($log.Top+$log.Height+16))
+ } catch {}
+}
+Update-Layout
 $buttons=@($lanButton,$directButton,$usbButton,$refreshButton,$save,$setup,$test,$queue,$download,$wifiSettings,$diag,$webButton,$legacyButton)
 $script:busy=$false;$script:target='';$script:lastMode='';$script:pendingMode='';$script:refreshBusy=$false
 $script:driverOK=$true
