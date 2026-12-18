@@ -1,0 +1,66 @@
+# Brother 打印助手 · Brother PrinterSwitch v1.8
+
+Windows 小工具（PowerShell 5.1 + WinForms）：在 Brother DCP-T725DW 的 **LAN / Wi-Fi Direct / USB** 三种打印方式之间一键切换，自动配置两个 LPR 打印队列，并在切换成功后通知已打开的 Word 跟随新打印机。
+
+## 下载
+
+- **v1.8 直接下载**：[`dist/Brother_PrinterSwitch_v1.8.exe`](https://github.com/ltj-github/Brother_PrinterSwitch/raw/main/dist/Brother_PrinterSwitch_v1.8.exe)
+- **Releases 页面**：<https://github.com/ltj-github/Brother_PrinterSwitch/releases>
+- **项目主页**：<https://github.com/ltj-github/Brother_PrinterSwitch>
+
+> 单文件 exe，无需安装，双击运行。建议先安装 Brother 官方驱动（Brother DCP-T725DW Printer）。
+
+## v1.8 功能
+
+- **界面与图标**：各按钮配 Segoe MDL2 Assets 图标（Wi-Fi、USB、刷新、保存、设置、打印、列表、下载、复制、网页、电源）；顶部显示版本号与「GitHub 项目与下载」链接；移除旧版状态提示文案。
+- **一键切换**：切换 LAN / Wi-Fi Direct / USB 有线；连接与打印通道验证在后台执行，窗口保持响应，状态与日志实时更新。
+- **自动配置队列**：创建/复用 `Brother T725DW-LAN`（192.168.10.112）与 `Brother T725DW-Direct`（192.168.118.1），LPR 队列 `BINARY_P1` / TCP 515。
+- **Word 跟随**：切换成功后轮询确认系统默认已生效，再通过 COM 写入运行中 Word 的 `ActivePrinter`（实测约 0.2 秒）；找不到 Word 或异常只记日志，不影响主流程。
+- **关闭 Windows 自动管理默认**：底部按钮把 `HKCU\Software\Microsoft\Windows NT\CurrentVersion\Windows\LegacyDefaultPrinterMode` 写为 1 并读回校验，按钮文字随轮询显示当前状态。
+- **驱动检测与 USB 保护**：启动时检测官方驱动（`Get-PrinterDriver` → `Win32_PrinterDriver` → 现有队列 `DriverName` 三级回退）；缺失时弹出三选一警告框（仍然继续 / 打开下载页并退出 / 退出）。强行继续进入只读保护模式：自动配置、切换、USB 检测被拦截；自动配置前后对 USB 队列做快照比对，并拒绝修改同名 USB 队列。
+- **辅助功能**：打印测试页、打开打印队列、官方驱动下载、Windows Wi-Fi 设置、打开打印机网页、复制诊断信息。
+
+## 运行环境
+
+- Windows 10 / 11，Windows PowerShell 5.1
+- Brother DCP-T725DW 官方打印驱动（[官方下载页](https://support.brother.com/g/b/downloadtop.aspx?c=cn&lang=zh&prod=dcpt725dw_cn)）
+- 「自动配置」需要管理员权限（UAC）以创建 LPR 端口与打印队列
+
+## 目录结构
+
+```
+PrinterSwitch.ps1          主程序（PowerShell 5.1 + WinForms）
+build.py                   纯 Python 打包脚本（生成 x64 启动器并嵌入压缩后的脚本）
+README.md                  GitHub 项目说明
+README_V1.8.txt            版本说明
+dist/                      打包输出：Brother_PrinterSwitch_v1.8.exe
+backup_v1.7_2026-12-17/    历史备份（不纳入 git）
+```
+
+## 构建
+
+在 Windows 上安装 Python 3 后，在项目目录执行：
+
+```
+python build.py
+```
+
+输出：`dist\Brother_PrinterSwitch_v1.8.exe`。
+
+打包原理：`build.py` 手写 x64 启动器（MZ/PE、导入表、资源节），把 `PrinterSwitch.ps1` 以 UTF-8 读取、gzip 压缩、base64 编码后写入 exe 的 `.data` 节（前后标记 `@@BTWLAN-BEGIN@@` / `@@BTWLAN-END@@`）。图标/清单/版本资源母本依次查找：本机 v1.5 路径 → `dist\` 当前版本 → `dist\` 或根目录的 v1.7 exe。
+
+## 默认配置
+
+位于 `PrinterSwitch.ps1` 的 `$cfg / $names / $driver`：
+
+- LAN IP `192.168.10.112`，Direct IP `192.168.118.1`
+- LAN Wi-Fi `1117`，Direct Wi-Fi `DIRECT-ACDCP-T725DW_BRf6d0`，无线接口 `WLAN`
+- 打印队列 `Brother T725DW-LAN` / `Brother T725DW-Direct`，LPR 队列 `BINARY_P1`，TCP 515
+
+可在界面「网络配置」中修改并保存（写入 `%LOCALAPPDATA%\BrotherPrinterSwitchEXE\config.json`）。
+
+## 说明与边界
+
+- 实测环境为 Windows + Word 16.0；不同 Office / WPS 版本、多用户会话、Word 弹出模态对话框或管理员权限不一致时，COM 推送可能失败，兜底方式是重新打开 Word。
+- 本工具不修改、不删除已有打印机与 USB 队列；仅管理自己的两个队列与端口。
+- 软件按现状提供，使用风险自负。

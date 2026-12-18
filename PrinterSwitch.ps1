@@ -1,0 +1,1138 @@
+$ErrorActionPreference='Stop'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+[System.Windows.Forms.Application]::EnableVisualStyles()
+# Hidden PowerShell has no console; netsh then emits UTF-8 while the console decoder defaults to the OEM code page.
+# Force UTF-8 so any netsh fallback output is decoded correctly instead of turning into mojibake.
+try {[Console]::OutputEncoding=New-Object System.Text.UTF8Encoding($false)} catch {}
+$driver='Brother DCP-T725DW Printer'
+$names=@{LAN='Brother T725DW-LAN';Direct='Brother T725DW-Direct'}
+$cfgDir=Join-Path $env:LOCALAPPDATA 'BrotherPrinterSwitchEXE'
+$cfgPath=Join-Path $cfgDir 'config.json'
+$defaults=@('192.168.10.112','192.168.118.1','1117','DIRECT-ACDCP-T725DW_BRf6d0','WLAN')
+$cfg=$defaults.Clone()
+try {
+ $saved=Get-Content -LiteralPath $cfgPath -Raw | ConvertFrom-Json
+ if($saved -is [array] -and $saved.Count -eq 5){for($i=0;$i -lt 5;$i++){if($saved[$i]){$cfg[$i]=[string]$saved[$i]}}}
+} catch {}
+try {
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Collections.Generic;
+using System.Net.NetworkInformation;
+public static class Btwlan {
+ [DllImport("wlanapi.dll")] static extern uint WlanOpenHandle(uint v,IntPtr r,out uint n,out IntPtr h);
+ [DllImport("wlanapi.dll")] static extern uint WlanEnumInterfaces(IntPtr h,IntPtr r,out IntPtr p);
+ [DllImport("wlanapi.dll")] static extern uint WlanScan(IntPtr h,ref Guid g,IntPtr ssid,IntPtr ie,IntPtr reserved);
+ [DllImport("wlanapi.dll")] static extern uint WlanQueryInterface(IntPtr h,ref Guid g,uint op,IntPtr r,out uint size,out IntPtr d,IntPtr t);
+ [DllImport("wlanapi.dll")] static extern uint WlanGetProfileList(IntPtr h,ref Guid g,IntPtr r,out IntPtr list);
+ [DllImport("wlanapi.dll")] static extern uint WlanGetProfile(IntPtr h,ref Guid g,[MarshalAs(UnmanagedType.LPWStr)] string name,IntPtr r,out IntPtr xml,out uint flags,out uint access);
+ [DllImport("wlanapi.dll")] static extern uint WlanConnect(IntPtr h,ref Guid g,ref WLAN_CONNECTION_PARAMETERS p,IntPtr r);
+ [DllImport("wlanapi.dll")] static extern uint WlanGetAvailableNetworkList(IntPtr h,ref Guid g,uint flags,IntPtr r,out IntPtr list);
+ [DllImport("wlanapi.dll")] static extern void WlanFreeMemory(IntPtr p);
+ [DllImport("wlanapi.dll")] static extern uint WlanCloseHandle(IntPtr h,IntPtr r);
+ [StructLayout(LayoutKind.Sequential)] struct DOT11_SSID { public int uSsidLen; [MarshalAs(UnmanagedType.ByValArray,SizeConst=32)] public byte[] ucSsid; }
+ [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)] struct WLAN_CONNECTION_PARAMETERS { public int wlanConnectionMode; [MarshalAs(UnmanagedType.LPWStr)] public string strProfile; public IntPtr pDot11Ssid; public IntPtr pDesiredBssidList; public int dot11BssType; public int dwFlags; }
+ public class Link { public string Alias; public string Ssid; }
+ static bool FindGuid(string alias,out Guid g){
+  g=Guid.Empty;
+  foreach(var n in NetworkInterface.GetAllNetworkInterfaces()){ if(n.Name==alias){ Guid id; if(Guid.TryParse(n.Id,out id)){ g=id; return true; } } }
+  return false;
+ }
+ public static uint Scan(string wantedAlias){
+  Guid g; if(!FindGuid(wantedAlias,out g))return 0xFFFFFFFF;
+  uint ver; IntPtr h; if(WlanOpenHandle(2,IntPtr.Zero,out ver,out h)!=0)return 0xFFFFFFFF;
+  try { return WlanScan(h,ref g,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero); } finally { WlanCloseHandle(h,IntPtr.Zero); }
+ }
+ public static Link[] Links(){
+  uint ver; IntPtr h;
+  if(WlanOpenHandle(2,IntPtr.Zero,out ver,out h)!=0)throw new Exception("WLAN unavailable");
+  IntPtr p=IntPtr.Zero; var list=new List<Link>();
+  try {
+   if(WlanEnumInterfaces(h,IntPtr.Zero,out p)!=0)throw new Exception("WLAN enumeration failed");
+   int count=Marshal.ReadInt32(p);
+   for(int i=0;i<count;i++){
+    IntPtr q=IntPtr.Add(p,8+i*532);
+    var g=(Guid)Marshal.PtrToStructure(q,typeof(Guid));
+    string alias=null; foreach(var n in NetworkInterface.GetAllNetworkInterfaces()){ Guid id; if(Guid.TryParse(n.Id,out id)&&id==g){alias=n.Name;break;}}
+    if(alias==null)continue;
+    uint size; IntPtr d=IntPtr.Zero;
+    try {
+     uint rc=WlanQueryInterface(h,ref g,7,IntPtr.Zero,out size,out d,IntPtr.Zero);
+     if(rc!=0||size<556||Marshal.ReadInt32(d)!=1)continue;
+     int len=Marshal.ReadInt32(d,520);if(len<1||len>32)continue;
+     byte[] b=new byte[len];Marshal.Copy(IntPtr.Add(d,524),b,0,len);
+     list.Add(new Link{Alias=alias,Ssid=Encoding.UTF8.GetString(b)});
+    } finally {if(d!=IntPtr.Zero)WlanFreeMemory(d);}
+   }
+   return list.ToArray();
+  } finally {if(p!=IntPtr.Zero)WlanFreeMemory(p);WlanCloseHandle(h,IntPtr.Zero);}
+ }
+ public static string[] Profiles(string alias){
+  Guid g; if(!FindGuid(alias,out g)) return new string[0];
+  uint ver; IntPtr h; if(WlanOpenHandle(2,IntPtr.Zero,out ver,out h)!=0) return new string[0];
+  IntPtr list=IntPtr.Zero; var res=new List<string>();
+  try {
+   if(WlanGetProfileList(h,ref g,IntPtr.Zero,out list)!=0) return res.ToArray();
+   int n=Marshal.ReadInt32(list);
+   for(int i=0;i<n;i++){ string nm=Marshal.PtrToStringUni(IntPtr.Add(list,8+i*516)); if(nm!=null) res.Add(nm); }
+   return res.ToArray();
+  } finally { if(list!=IntPtr.Zero) WlanFreeMemory(list); WlanCloseHandle(h,IntPtr.Zero); }
+ }
+ // Resolve a saved profile by the SSID embedded in the profile XML, not by localized netsh text.
+ public static string FindProfile(string alias,string ssid){
+  Guid g; if(!FindGuid(alias,out g)) return null;
+  uint ver; IntPtr h; if(WlanOpenHandle(2,IntPtr.Zero,out ver,out h)!=0) return null;
+  IntPtr list=IntPtr.Zero; string exact=null;
+  try {
+   if(WlanGetProfileList(h,ref g,IntPtr.Zero,out list)!=0) return null;
+   int n=Marshal.ReadInt32(list);
+   string wantHex=BitConverter.ToString(Encoding.UTF8.GetBytes(ssid)).Replace("-","");
+   for(int i=0;i<n;i++){
+    string nm=Marshal.PtrToStringUni(IntPtr.Add(list,8+i*516)); if(nm==null) continue;
+    if(nm==ssid && exact==null) exact=nm;
+    IntPtr xml; uint flags,access;
+    if(WlanGetProfile(h,ref g,nm,IntPtr.Zero,out xml,out flags,out access)==0 && xml!=IntPtr.Zero){
+     try {
+      string s=Marshal.PtrToStringUni(xml);
+      int a=s.IndexOf("<SSID>",StringComparison.OrdinalIgnoreCase);
+      if(a>=0){ int hx=s.IndexOf("<hex>",a,StringComparison.OrdinalIgnoreCase); int he=hx>=0?s.IndexOf("</hex>",hx,StringComparison.OrdinalIgnoreCase):-1;
+       if(hx>=0&&he>hx){ string hex=s.Substring(hx+5,he-hx-5).Trim(); if(string.Equals(hex,wantHex,StringComparison.OrdinalIgnoreCase)) return nm; } }
+     } finally { WlanFreeMemory(xml); }
+    }
+   }
+   return exact;
+  } catch { return exact; } finally { if(list!=IntPtr.Zero) WlanFreeMemory(list); WlanCloseHandle(h,IntPtr.Zero); }
+ }
+ public static string[] Available(string alias){
+  Guid g; if(!FindGuid(alias,out g)) return new string[0];
+  uint ver; IntPtr h; if(WlanOpenHandle(2,IntPtr.Zero,out ver,out h)!=0) return new string[0];
+  IntPtr list=IntPtr.Zero; var res=new List<string>();
+  try {
+   if(WlanGetAvailableNetworkList(h,ref g,0,IntPtr.Zero,out list)!=0) return res.ToArray();
+   int n=Marshal.ReadInt32(list);
+   for(int i=0;i<n;i++){
+    IntPtr it=IntPtr.Add(list,8+i*628);
+    int len=Marshal.ReadInt32(it,512);
+    if(len>0&&len<=32){ byte[] b=new byte[len]; Marshal.Copy(IntPtr.Add(it,516),b,0,len); int q=Marshal.ReadInt32(it,604); res.Add(Encoding.UTF8.GetString(b)+"|"+q); }
+   }
+   return res.ToArray();
+  } finally { if(list!=IntPtr.Zero) WlanFreeMemory(list); WlanCloseHandle(h,IntPtr.Zero); }
+ }
+ public static bool IsVisible(string alias,string ssid){
+  foreach(var s in Available(alias)){ int k=s.LastIndexOf('|'); if(k>0 && s.Substring(0,k)==ssid) return true; }
+  return false;
+ }
+ public static uint Connect(string alias,string profile,string ssid){
+  Guid g; if(!FindGuid(alias,out g)) return 0xFFFFFFFF;
+  uint ver; IntPtr h; if(WlanOpenHandle(2,IntPtr.Zero,out ver,out h)!=0) return 0xFFFFFFFF;
+  IntPtr sp=IntPtr.Zero;
+  try {
+   byte[] b=Encoding.UTF8.GetBytes(ssid);
+   DOT11_SSID ds=new DOT11_SSID(); ds.uSsidLen=b.Length; ds.ucSsid=new byte[32]; Array.Copy(b,ds.ucSsid,Math.Min(b.Length,32));
+   sp=Marshal.AllocHGlobal(Marshal.SizeOf(typeof(DOT11_SSID)));
+   Marshal.StructureToPtr(ds,sp,false);
+   WLAN_CONNECTION_PARAMETERS cp=new WLAN_CONNECTION_PARAMETERS();
+   cp.wlanConnectionMode=0; cp.strProfile=profile; cp.pDot11Ssid=sp; cp.pDesiredBssidList=IntPtr.Zero; cp.dot11BssType=1; cp.dwFlags=0;
+   return WlanConnect(h,ref g,ref cp,IntPtr.Zero);
+  } finally { if(sp!=IntPtr.Zero) Marshal.FreeHGlobal(sp); WlanCloseHandle(h,IntPtr.Zero); }
+ }
+}
+'@
+} catch {}
+$setupCode=@'
+param([string]$lan,[string]$direct)
+$ErrorActionPreference='Stop'
+$d='Brother DCP-T725DW Printer'
+if(-not (Get-PrinterDriver -Name $d -ErrorAction SilentlyContinue)){throw '未安装 Brother DCP-T725DW Printer 官方打印驱动。'}
+function Ensure([string]$name,[string]$port,[string]$ip){
+ function MatchPort($p,[string]$ip){
+  if(-not $p){return $false}
+  return ([string]$p.PrinterHostAddress -eq $ip -and [string]$p.LprQueueName -eq 'BINARY_P1' -and [string]$p.Protocol -eq 'LPR')
+ }
+ $p=Get-PrinterPort -Name $port -ErrorAction SilentlyContinue
+ if($p -and -not (MatchPort $p $ip)){$port+='_'+$ip.Replace('.','_');$p=Get-PrinterPort -Name $port -ErrorAction SilentlyContinue}
+ if($p -and -not (MatchPort $p $ip)){throw "端口 $port 存在但配置不匹配，请检查端口。"}
+ if(-not $p){Add-PrinterPort -Name $port -LprHostAddress $ip -LprQueueName 'BINARY_P1'}
+ $p=Get-PrinterPort -Name $port
+ if(-not (MatchPort $p $ip)){throw "无法验证 $port 的 LPR 配置。"}
+ $p=Get-Printer -Name $name -ErrorAction SilentlyContinue
+ if($p -and $p.PortName -match '^USB\d+$'){throw "同名队列 $name 当前绑定在 USB 端口，未做任何修改。"}
+ $q=Get-Printer -Name $name -ErrorAction SilentlyContinue
+ if(-not $q){Add-Printer -Name $name -DriverName $d -PortName $port}
+ else {
+  if($q.DriverName -ne $d){throw "同名队列 $name 使用其他驱动，原队列未更改。"}
+  if($q.PortName -ne $port){
+   if(@(Get-PrintJob -PrinterName $name).Count -gt 0){throw "$name 仍有打印任务，未修改端口。"}
+   Set-Printer -Name $name -PortName $port
+  }
+ }
+ $q=Get-Printer -Name $name
+ if($q.PortName -ne $port -or $q.DriverName -ne $d){throw "无法验证打印队列 $name"}
+}
+Ensure 'Brother T725DW-LAN' 'Brother_LAN' $lan
+Ensure 'Brother T725DW-Direct' 'Brother_Direct' $direct
+'@
+# ---------------------------------------------------------------------------
+# Pure helper library. It is dot-sourced on the UI thread AND prepended to every
+# background runspace task so that no network/WMI/netsh call ever runs on the
+# UI thread (v1.8: fixes "not responding" freezes).
+# ---------------------------------------------------------------------------
+$libText=@'
+try { Add-Type -AssemblyName System.Management -ErrorAction SilentlyContinue } catch {}
+function Get-Links {
+ $a=@()
+ try {$a=@([Btwlan]::Links())} catch {}
+ if($a.Count -gt 0){return $a}
+ try {
+  $lines=& netsh.exe wlan show interfaces 2>&1
+  $alias=''
+  foreach($line in $lines){
+   if([string]$line -match '^\s*(?:Name|名称)\s*:\s*(.*?)\s*$'){$alias=$Matches[1]}
+   elseif([string]$line -match '^\s*SSID\s*:\s*(.*?)\s*$' -and $alias){[pscustomobject]@{Alias=$alias;Ssid=$Matches[1]}}
+  }
+ } catch {}
+}
+function Get-IPv4([string]$alias) {
+ try {
+  $nic=[Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()|Where-Object {$_.Name -eq $alias -and $_.OperationalStatus -eq 'Up'}|Select-Object -First 1
+  if($nic){$nic.GetIPProperties().UnicastAddresses|Where-Object {$_.Address.AddressFamily -eq 'InterNetwork' -and $_.Address.ToString() -notlike '169.254.*'}|ForEach-Object {$_.Address.ToString()}}
+ } catch {}
+}
+function Get-SubnetIPs([string]$alias,[string]$target){
+ $dest=[Net.IPAddress]::Parse($target).GetAddressBytes()
+ foreach($nic in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()){
+  if($nic.Name -ne $alias -or $nic.OperationalStatus -ne 'Up'){continue}
+  foreach($u in $nic.GetIPProperties().UnicastAddresses){
+   if($u.Address.AddressFamily -ne 'InterNetwork' -or $u.Address.ToString() -like '169.254.*'){continue}
+   $bytes=$u.Address.GetAddressBytes();$mask=$u.IPv4Mask.GetAddressBytes();$ok=$true
+   for($j=0;$j -lt 4;$j++){if(($bytes[$j] -band $mask[$j]) -ne ($dest[$j] -band $mask[$j])){$ok=$false}}
+   if($ok){$u.Address.ToString()}
+  }
+ }
+}
+function Find-Alias([string]$ip){
+ foreach($nic in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()){
+  foreach($u in $nic.GetIPProperties().UnicastAddresses){if($u.Address.ToString() -eq $ip){return $nic.Name}}
+ }
+ return '未知接口'
+}
+# Non-blocking (bounded) TCP probe. Never pumps the message loop, so it is safe in background runspaces.
+function Probe([string]$ip,[string]$source='',[int]$timeout=950) {
+ $c=$null
+ try {
+  if($source){$ep=[Net.IPEndPoint]::new([Net.IPAddress]::Parse($source),0);$c=[Net.Sockets.TcpClient]::new($ep)}
+  else {$c=[Net.Sockets.TcpClient]::new([Net.Sockets.AddressFamily]::InterNetwork)}
+  $t=$c.ConnectAsync($ip,515)
+  $done=$false
+  try { $done=$t.Wait($timeout) } catch { $done=$true }
+  if($done -and $t.Status -eq 'RanToCompletion' -and $c.Connected){
+   $local=$c.Client.LocalEndPoint.Address.ToString()
+   return [pscustomobject]@{OK=$true;IP=$local;Alias=(Find-Alias $local)}
+  }
+ } catch {} finally {if($c){$c.Dispose()}}
+ return [pscustomobject]@{OK=$false;IP='';Alias=''}
+}
+function Get-Mode {
+ $links=@(Get-Links)
+ $link=$links|Where-Object {$_.Alias -eq $cfg[4]}|Select-Object -First 1
+ if($link -and $link.Ssid -ceq $cfg[3]){return 'Direct'}
+ if($link -and $link.Ssid -ceq $cfg[2]){return 'LAN'}
+ return ''
+}
+function Assess([string]$mode){
+ $idx=0;if($mode -eq 'Direct'){$idx=1}
+ $ip=$cfg[$idx];$expected=$cfg[$idx+2]
+ $links=@(Get-Links)
+ $link=$links|Where-Object {$_.Alias -eq $cfg[4]}|Select-Object -First 1
+ $ssid='未检测到';if($link){$ssid=$link.Ssid}
+ $wifi=($ssid -ceq $expected)
+ $ips=@(Get-SubnetIPs $cfg[4] $ip)
+ $physical=$false;$physicalIP=''
+ if($wifi){foreach($src in $ips){$p=Probe $ip $src 900;if($p.OK){$physical=$true;$physicalIP=$src;break}}}
+ $system=Probe $ip '' 2500
+ $after=@(Get-Links)|Where-Object {$_.Alias -eq $cfg[4]}|Select-Object -First 1
+ $currentIPs=@(Get-IPv4 $cfg[4])
+ $confirmed=($after -and $after.Ssid -ceq $expected -and @(Get-SubnetIPs $cfg[4] $ip).Count -gt 0)
+ if($after){$ssid=$after.Ssid}else{$ssid='未检测到'}
+ $virtual=($system.OK -and $system.Alias -ne $cfg[4])
+ $sourceText='不通';if($physical){$sourceText=$physicalIP+' / TCP 通过'}
+ $routeText='不通';if($system.OK){$routeText=$system.Alias+' / '+$system.IP+' / TCP 通过'}
+ $ready=($confirmed -and $system.OK)
+ if(-not $confirmed){$headline='未确认目标 Wi-Fi 与同网段 IPv4'}
+ elseif(-not $system.OK){$headline='Wi-Fi 已连接 · 系统 TCP 515 未通过'}
+ elseif($virtual -or -not $physical){$headline='系统路由可达 · 需打印测试验证'}
+ else {$headline='Wi-Fi 和 TCP 515 已就绪 · 待实际打印'}
+ return [pscustomobject]@{Ready=$ready;Physical=$physical;System=$system.OK;Virtual=$virtual;Headline=$headline;SSID=$ssid;IPs=($currentIPs -join ', ');Source=$sourceText;Route=$routeText}
+}
+function Set-DefaultPrinter([string]$q){
+ # Fire-and-forget: printui /y exits in ~0.3s; never block the UI or worker waiting for the spooler.
+ try {
+  Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\rundll32.exe') -ArgumentList ('printui.dll,PrintUIEntry /y /n "'+$q+'"') -WindowStyle Hidden
+  return [pscustomobject]@{OK=$true;Message='已请求设为默认打印机：'+$q}
+ } catch {}
+ return [pscustomobject]@{OK=$false;Message='默认打印机设置失败，仍可定向打印：'+$q}
+}
+function Get-DefaultPrinterName {
+ try {
+  $s=New-Object System.Management.ManagementObjectSearcher('SELECT Name FROM Win32_Printer WHERE Default=True')
+  foreach($o in $s.Get()){ return [string]$o['Name'] }
+ } catch {}
+ return ''
+}
+function Get-LegacyDefaultMode {
+ try {
+  $k=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows NT\CurrentVersion\Windows',$false)
+  if($k){
+   try { $v=$k.GetValue('LegacyDefaultPrinterMode',$null) } finally { $k.Close() }
+   if($null -ne $v){ return [int]$v }
+  }
+ } catch {}
+ return -1
+}
+function Test-DriverInstalled([string]$name=$driver){
+ if(-not $name){return $false}
+ try {
+  $d=Get-PrinterDriver -Name $name -ErrorAction SilentlyContinue
+  if($d){return $true}
+ } catch {}
+ try {
+  $c=Get-CimInstance Win32_PrinterDriver -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $name -or $_.Name -like ($name+' *') } | Select-Object -First 1
+  if($c){return $true}
+ } catch {}
+ try {
+  $p=Get-Printer -ErrorAction SilentlyContinue | Where-Object { $_.DriverName -eq $name } | Select-Object -First 1
+  if($p){return $true}
+ } catch {}
+ return $false
+}
+function Check-Queue([string]$mode){
+ try { Import-Module PrintManagement -ErrorAction SilentlyContinue } catch {}
+ $q=Get-Printer -Name $names[$mode] -ErrorAction SilentlyContinue
+ if(-not $q -or $q.DriverName -ne $driver){throw '打印队列或驱动未配置。请点击「自动配置」。'}
+ $p=Get-PrinterPort -Name $q.PortName -ErrorAction SilentlyContinue
+ $index=0;if($mode -eq 'Direct'){$index=1}
+ if(-not $p -or [string]$p.PrinterHostAddress -ne $cfg[$index] -or [string]$p.LprQueueName -ne 'BINARY_P1' -or [string]$p.Protocol -ne 'LPR'){throw '打印队列端口与 IP 设置不一致，请先自动配置。'}
+ return $q.Name
+}
+'@
+. ([scriptblock]::Create($libText))
+# ---------------------------------------------------------------- task bodies
+$switchBody=@'
+function Say([string]$m){ try { $logQueue.Enqueue([string]$m) } catch {} }
+function Stage([string]$title,[string]$detail){ try { $logQueue.Enqueue([string][char]1+'STAGE'+[string][char]1+$title+[string][char]1+$detail) } catch {} }
+function Is-TargetConnected { try { return (@([Btwlan]::Links() | Where-Object {$_.Alias -eq $alias -and $_.Ssid -ceq $ssid}).Count -gt 0) } catch { return $false } }
+try {
+ $q=Check-Queue $mode
+ if(Is-TargetConnected){
+  Say ('当前已连接目标 Wi-Fi：'+$ssid+'，开始验证打印通道')
+  Stage ('Wi-Fi 已连接：'+$ssid) ('正在验证打印通道（'+$mode+' / TCP 515）…')
+ } else {
+  $profile=$null
+  try { $profile=[Btwlan]::FindProfile($alias,$ssid) } catch { Say ('读取 Wi-Fi 配置文件失败：'+$_.Exception.Message) }
+  if($profile){ Say ('已找到保存的 Wi-Fi 配置文件：'+$profile) }
+  else { Say ('未找到与 SSID 匹配的已保存配置文件：'+$ssid+'（将尝试按 SSID 直接连接）') }
+  $connected=$false
+  for($attempt=1;$attempt -le 6;$attempt++){
+   if(Is-TargetConnected){$connected=$true;break}
+   Stage ('正在搜索 Wi-Fi：'+$ssid) ('第 '+$attempt+'/6 轮：正在扫描无线网络…')
+   Say ('第 '+$attempt+' 轮：主动扫描 '+$alias)
+   $scanRc=-1
+   try { $scanRc=[Btwlan]::Scan($alias) } catch { Say ('WlanScan 异常：'+$_.Exception.Message) }
+   $visible=$false
+   $clock=[Diagnostics.Stopwatch]::StartNew()
+   while($clock.Elapsed.TotalSeconds -lt 5){
+    if(Is-TargetConnected){$connected=$true;break}
+    try { if([Btwlan]::IsVisible($alias,$ssid)){$visible=$true;break} } catch {}
+    Start-Sleep -Milliseconds 300
+   }
+   if($connected){break}
+   $seen=$(if($visible){'已发现 '+$ssid}else{'暂未发现 '+$ssid})
+   Say ('扫描结果：'+$seen+'（WlanScan='+$scanRc+'）')
+   if($profile){
+    if($visible){Stage ('正在连接 Wi-Fi：'+$ssid) ('第 '+$attempt+'/6 轮：已发现目标，正在发起连接…')}
+    else{Stage ('正在连接 Wi-Fi：'+$ssid) ('第 '+$attempt+'/6 轮：暂未发现目标，仍尝试发起连接…')}
+    $rc=[uint32]::MaxValue
+    try { $rc=[Btwlan]::Connect($alias,$profile,$ssid) } catch { Say ('WlanConnect 异常：'+$_.Exception.Message) }
+    Say ('WlanConnect 返回 '+$rc)
+    Stage ('正在连接 Wi-Fi：'+$ssid) ('第 '+$attempt+'/6 轮：已发起连接，等待连接完成…')
+    if($rc -ne 0){
+     try { $out=& netsh.exe wlan connect "name=$profile" "ssid=$ssid" "interface=$alias" 2>&1; Say ('netsh 备用连接：'+(($out|Out-String).Trim())) } catch { Say ('netsh 备用连接异常：'+$_.Exception.Message) }
+    }
+   } else {
+    Stage ('正在连接 Wi-Fi：'+$ssid) ('第 '+$attempt+'/6 轮：未找到保存的配置，按 SSID 直接连接…')
+    try { $out=& netsh.exe wlan connect "name=$ssid" "ssid=$ssid" "interface=$alias" 2>&1; Say ('netsh 连接：'+(($out|Out-String).Trim())) } catch { Say ('netsh 连接异常：'+$_.Exception.Message) }
+    Stage ('正在连接 Wi-Fi：'+$ssid) ('第 '+$attempt+'/6 轮：已发起连接，等待连接完成…')
+   }
+   $clock=[Diagnostics.Stopwatch]::StartNew()
+   while($clock.Elapsed.TotalSeconds -lt 9){
+    if(Is-TargetConnected){$connected=$true;break}
+    Start-Sleep -Milliseconds 300
+   }
+   if($connected){break}
+   Say ('第 '+$attempt+' 轮未连接成功，继续重试')
+   Stage ('正在重试连接 Wi-Fi：'+$ssid) ('第 '+$attempt+'/6 轮未成功，准备下一轮…')
+  }
+  if(-not $connected){
+   $msg=$(if($profile){'已完成 6 轮扫描与连接，但仍未确认连接到 '+$ssid+'。'}else{'未找到已保存的 Wi-Fi 配置文件 '+$ssid+'，且按 SSID 直接连接失败。请先在 Windows Wi-Fi 列表中手动连接一次并勾选自动连接。'})
+   return [pscustomobject]@{OK=$false;Phase='connect';Message=$msg;Queue=$q;Assessment=$null}
+  }
+  Say ('已连接到目标 Wi-Fi：'+$ssid)
+  Stage ('Wi-Fi 已连接：'+$ssid) ('正在验证打印通道（'+$mode+' / TCP 515）…')
+ }
+ $clock=[Diagnostics.Stopwatch]::StartNew();$streak=0;$last=$null;$lastLine=''
+ while($clock.Elapsed.TotalSeconds -lt 40){
+  $a=$null
+  try { $a=Assess $mode } catch { $a=$null }
+  if($a){
+   $last=$a
+   if($a.Ready){$streak++}else{$streak=0}
+   $line=$a.Headline+'；稳定 '+$streak+'/2；本机 '+(@($a.IPs) -join ',')
+   if($line -ne $lastLine){
+    Say ('验证 '+$mode+'：'+$line); $lastLine=$line
+    Stage ('正在验证打印通道…') ($mode+' · '+$line)
+   }
+   if($streak -ge 2){
+    Say ('打印通道验证通过：'+$a.Headline)
+    return [pscustomobject]@{OK=$true;Phase='done';Message='已连接';Queue=$q;Assessment=$a}
+   }
+  } else { $streak=0 }
+  Start-Sleep -Milliseconds 900
+ }
+ return [pscustomobject]@{OK=$false;Phase='verify';Message='Wi-Fi 已发起连接，但 40 秒内未完成稳定的打印端口验证。';Queue=$q;Assessment=$last}
+} catch {
+ return [pscustomobject]@{OK=$false;Phase='error';Message=('后台任务异常：'+$_.Exception.Message);Queue='';Assessment=$null}
+}
+'@
+$statusBody=@'
+try {
+ $m=Get-Mode
+ $links=@(Get-Links)
+ $a=$null
+ if($m -and ($force -or $m -ne $lastMode)){ $a=Assess $m }
+ $def=Get-DefaultPrinterName
+ $lg=Get-LegacyDefaultMode
+ return [pscustomobject]@{OK=$true;Mode=$m;Assess=$a;Links=$links;Default=$def;Legacy=$lg;Error=''}
+} catch { return [pscustomobject]@{OK=$false;Mode='';Assess=$null;Links=@();Default='';Legacy=-1;Error=$_.Exception.Message} }
+'@
+$wordPushBody=@'
+try {
+ $clock=[Diagnostics.Stopwatch]::StartNew()
+ $def=''
+ while($clock.Elapsed.TotalMilliseconds -lt 5000){
+  $def=Get-DefaultPrinterName
+  if($def -eq $queue){break}
+  Start-Sleep -Milliseconds 150
+ }
+ $confirmed=($def -eq $queue)
+ $attached=$false;$changed=$false;$before='';$after='';$err=''
+ for($i=0;$i -lt 3;$i++){
+  try {
+   $w=[Runtime.InteropServices.Marshal]::GetActiveObject('Word.Application')
+   $attached=$true
+   $before=[string]$w.ActivePrinter
+   if($before -ne $queue){ $w.ActivePrinter=$queue; $changed=$true }
+   $after=[string]$w.ActivePrinter
+   $err=''
+   break
+  } catch { $err=$_.Exception.Message; Start-Sleep -Milliseconds 300 }
+ }
+ return [pscustomobject]@{OK=$true;Queue=$queue;DefaultConfirmed=$confirmed;Default=$def;Attached=$attached;Changed=$changed;Before=$before;After=$after;Error=$err}
+} catch { return [pscustomobject]@{OK=$false;Queue=$queue;Error=$_.Exception.Message} }
+'@
+$usbBody=@'
+try {
+ try { Import-Module PrintManagement -ErrorAction SilentlyContinue } catch {}
+ $u=@(Get-Printer|Where-Object {$_.DriverName -eq $driver -and $_.PortName -match '^USB\d+$'})
+ if($u.Count -eq 0){throw '未发现 Brother 官方驱动的 USB 打印队列。请插上数据线并安装 USB 驱动。'}
+ if($u.Count -gt 1){
+  $d=@($u|Where-Object {$_.PrinterStatus -eq 'Normal'})
+  if($d.Count -eq 1){$q=$d[0].Name}else{throw '发现多个 USB 队列，请在 Windows 打印机设置中确认正确的队列。'}
+ } else {$q=$u[0].Name}
+ return [pscustomobject]@{OK=$true;Queue=$q;Note='';Error=''}
+} catch { return [pscustomobject]@{OK=$false;Queue='';Error=$_.Exception.Message} }
+'@
+$queueBody=@'
+try {
+ try { Import-Module PrintManagement -ErrorAction SilentlyContinue } catch {}
+ $q=''
+ if($target -and $target -notin @($names.LAN,$names.Direct)){$q=$target}
+ else{
+  $m=Get-Mode
+  if($m){$q=Check-Queue $m}
+  elseif($target){$q=$target}
+  else{
+   $u=@(Get-Printer|Where-Object {$_.DriverName -eq $driver -and $_.PortName -match '^USB\d+$'})
+   if($u.Count -eq 0){throw '未发现 Brother 官方驱动的 USB 打印队列。'}
+   $q=$u[0].Name
+  }
+ }
+ return [pscustomobject]@{OK=$true;Queue=$q;Error=''}
+} catch { return [pscustomobject]@{OK=$false;Queue='';Error=$_.Exception.Message} }
+'@
+$testCheckBody=@'
+try {
+ try { Import-Module PrintManagement,CimCmdlets -ErrorAction SilentlyContinue } catch {}
+ $q=''
+ if($target -and $target -notin @($names.LAN,$names.Direct)){$q=$target}
+ else{
+  $m=Get-Mode
+  if($m){$q=Check-Queue $m}
+  elseif($target){$q=$target}
+  else{
+   $u=@(Get-Printer|Where-Object {$_.DriverName -eq $driver -and $_.PortName -match '^USB\d+$'})
+   if($u.Count -eq 0){throw '未发现 Brother 官方驱动的 USB 打印队列。请插上数据线并安装 USB 驱动。'}
+   if($u.Count -gt 1){
+    $d=@($u|Where-Object {$_.PrinterStatus -eq 'Normal'})
+    if($d.Count -eq 1){$q=$d[0].Name}else{throw '发现多个 USB 队列，请在 Windows 打印机设置中确认正确的队列。'}
+   } else {$q=$u[0].Name}
+  }
+ }
+ $m=Get-Mode
+ $need=$false;$head=''
+ if($q -in @($names.LAN,$names.Direct)){
+  if(-not $m -or $q -ne $names[$m]){throw '当前 Wi-Fi 与打印队列不匹配，请先切换模式。'}
+  $a=Assess $m
+  if(-not $a.Ready -or $a.Virtual -or -not $a.Physical){$need=$true;$head=$a.Headline}
+ }
+ $p=Get-CimInstance Win32_Printer|Where-Object {$_.Name -eq $q}|Select-Object -First 1
+ if(-not $p){throw '所选打印队列已不存在。'}
+ return [pscustomobject]@{OK=$true;Queue=$q;NeedConfirm=$need;Headline=$head;Error=''}
+} catch { return [pscustomobject]@{OK=$false;Queue='';NeedConfirm=$false;Headline='';Error=$_.Exception.Message} }
+'@
+$printBody=@'
+try {
+ try { Import-Module CimCmdlets -ErrorAction SilentlyContinue } catch {}
+ $p=Get-CimInstance Win32_Printer|Where-Object {$_.Name -eq $queue}|Select-Object -First 1
+ if(-not $p){throw '所选打印队列已不存在。'}
+ $rv=-1;$err=''
+ try { $r=Invoke-CimMethod -InputObject $p -MethodName PrintTestPage; $rv=[int]$r.ReturnValue } catch { $rv=-1;$err=$_.Exception.Message }
+ return [pscustomobject]@{OK=$true;ReturnValue=$rv;Error=$err}
+} catch { return [pscustomobject]@{OK=$false;ReturnValue=-1;Error=$_.Exception.Message} }
+'@
+$setupBody=@'
+try {
+ try { Import-Module PrintManagement -ErrorAction SilentlyContinue } catch {}
+ if(-not (Test-DriverInstalled $driver)){throw '未安装型号对应的 Brother 官方打印驱动，请点击驱动下载。'}
+ $usbBefore=@(Get-Printer | Where-Object { $_.PortName -match '^USB\d+$' } | ForEach-Object { $_.Name+'|'+$_.DriverName+'|'+$_.PortName })
+ $principal=New-Object Security.Principal.WindowsPrincipal ([Security.Principal.WindowsIdentity]::GetCurrent())
+ if($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){
+  & ([scriptblock]::Create($setupCode)) $cfg[0] $cfg[1]
+ } else {
+  $result=Join-Path $env:TEMP ('BrotherSetup-'+[guid]::NewGuid().ToString()+'.txt')
+  $quotedResult=$result.Replace("'","''")
+  $setupEncoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($setupCode))
+  $child=@('$ErrorActionPreference=''Stop''','try { $code=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String(''__ENC__'')); & ([scriptblock]::Create($code)) ''__LAN__'' ''__DIR__''; ''OK'' | Set-Content -LiteralPath ''__RES__'' -Encoding UTF8; exit 0 } catch { $_.Exception.Message | Set-Content -LiteralPath ''__RES__'' -Encoding UTF8; exit 1 }') -join "`r`n"
+  $child=$child.Replace('__ENC__',$setupEncoded).Replace('__LAN__',$cfg[0]).Replace('__DIR__',$cfg[1]).Replace('__RES__',$quotedResult)
+  $enc=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($child))
+  try {
+   $proc=Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @('-NoProfile','-NonInteractive','-WindowStyle','Hidden','-EncodedCommand',$enc) -Verb RunAs -WindowStyle Hidden -PassThru
+   if(-not $proc.WaitForExit(180000)){ try{$proc.Kill()}catch{}; throw '管理员配置超时，已取消等待。' }
+   if($proc.ExitCode -ne 0){$msg='管理员配置失败或取消。';if(Test-Path $result){$msg=Get-Content $result -Raw};throw $msg}
+  } finally {Remove-Item -LiteralPath $result -Force -ErrorAction SilentlyContinue}
+ }
+ [void](Check-Queue 'LAN');[void](Check-Queue 'Direct')
+ $usbAfter=@(Get-Printer | Where-Object { $_.PortName -match '^USB\d+$' } | ForEach-Object { $_.Name+'|'+$_.DriverName+'|'+$_.PortName })
+ $usbLost=@($usbBefore | Where-Object { $usbAfter -notcontains $_ })
+ if($usbLost.Count -gt 0){throw ('配置后检测到 USB 打印队列发生变化，请检查：'+($usbLost -join '；'))}
+ return [pscustomobject]@{OK=$true;Message=('双模式配置成功；USB 队列保护检查通过（'+$usbBefore.Count+' 个未受影响）')}
+} catch { return [pscustomobject]@{OK=$false;Message=$_.Exception.Message} }
+'@
+$diagBody=@'
+try {
+ try { Import-Module PrintManagement,CimCmdlets,NetTCPIP -ErrorAction SilentlyContinue } catch {}
+ $report=@('Brother V1.8',(Get-Date).ToString(),($cfg -join ' | '))
+ try { $report+= (Get-Printer | Format-Table Name,DriverName,PortName -AutoSize | Out-String) } catch { $report+=('Get-Printer 失败：'+$_.Exception.Message) }
+ try { $report+= (Get-PrinterDriver | Where-Object {$_.Name -like '*Brother*'} | Format-Table Name | Out-String) } catch {}
+ try { $report+= (Test-NetConnection $cfg[0] -Port 515 -WarningAction SilentlyContinue | Format-List * | Out-String) } catch { $report+=('Test-NetConnection 失败：'+$_.Exception.Message) }
+ return [pscustomobject]@{OK=$true;Report=($report -join "`r`n");Error=''}
+} catch { return [pscustomobject]@{OK=$false;Report='';Error=$_.Exception.Message} }
+'@
+# ---------------------------------------------------------------- UI helpers
+function Save-Settings {
+ $new=@($fields|ForEach-Object {$_.Text.Trim()})
+ for($i=0;$i -lt 2;$i++){
+  $parsed=$null
+  if(-not ($new[$i] -match '^\d{1,3}(\.\d{1,3}){3}$') -or -not [Net.IPAddress]::TryParse($new[$i],[ref]$parsed) -or $parsed.AddressFamily -ne 'InterNetwork'){throw '请填写有效 IPv4 地址。'}
+  $new[$i]=$parsed.ToString()
+ }
+ if($new[0] -eq $new[1]){throw 'LAN 与直连 IP 不应相同。'}
+ for($i=2;$i -lt 5;$i++){if(-not $new[$i] -or $new[$i] -match '["\x00-\x1f]'){throw '请填写有效的 Wi-Fi 名称和接口名。'}}
+ if($new[2] -ceq $new[3]){throw '两个 Wi-Fi 名称不能相同。'}
+ $script:cfg=$new
+ [void](New-Item -ItemType Directory -Path $cfgDir -Force)
+ $cfg|ConvertTo-Json -Compress|Set-Content -LiteralPath $cfgPath -Encoding UTF8
+}
+function Write-Log([string]$line){
+ try {
+  if($log.TextLength -gt 20000){$log.Text=$log.Text.Substring($log.TextLength-10000)}
+  $log.AppendText(('['+(Get-Date -Format 'HH:mm:ss')+'] '+$line+"`r`n"))
+  $log.SelectionStart=$log.TextLength;$log.ScrollToCaret()
+ } catch {}
+}
+function Status([string]$title,[string]$detail,[string]$tone='info'){
+ $status.Text=$title;$details.Text=$detail
+ switch($tone){'ok'{$status.ForeColor=[Drawing.Color]::FromArgb(12,120,96)}'warn'{$status.ForeColor=[Drawing.Color]::FromArgb(172,92,15)}'bad'{$status.ForeColor=[Drawing.Color]::FromArgb(174,46,55)}default{$status.ForeColor=[Drawing.Color]::FromArgb(25,61,105)}}
+}
+function Show-Assessment($mode,$a){
+ $tone='warn';if($a.Ready -and $a.Physical -and -not $a.Virtual){$tone='ok'}
+ $label=if($mode -eq 'Direct'){'Wi-Fi Direct'}else{'LAN'}
+ Status ($label+'  |  '+$a.Headline) ("实际 Wi-Fi："+$a.SSID+"  ·  本机 IPv4："+$a.IPs+"`r`n绑定 WLAN 探测："+$a.Source+"`r`n系统路由探测："+$a.Route) $tone
+ Write-Log ($label+'：'+$a.Headline+'；系统路由 '+$a.Route+'；绑定探测 '+$a.Source)
+}
+function Choose-Default([string]$q,[string]$note=''){
+ $script:target=$q
+ $selected.Text='已选择：'+$q
+ if($note){Write-Log $note}
+}
+function Update-LegacyButton([int]$v){
+ try {
+  if($v -eq 1){$legacyButton.Text='Windows 自动管理默认：已关闭'}
+  elseif($v -eq 0){$legacyButton.Text='关闭 Windows 自动管理默认（当前：开）'}
+  else{$legacyButton.Text='关闭 Windows 自动管理默认（未设置）'}
+ } catch {}
+}
+function Start-WordPush([string]$q){
+ try {
+  if(-not (Start-Bg 'wordpush' '$queue' $wordPushBody @($q))){
+   Write-Log 'Word 推送未启动（后台任务被占用）；重开 Word 即可读取新默认。'
+  } else {
+   Write-Log ('已排队通知运行中的 Word 切换到：'+$q)
+  }
+ } catch { Write-Log ('Word 推送启动失败：'+$_.Exception.Message) }
+}
+function Set-ModeButtons([string]$mode){
+ foreach($pair in @(@($lanButton,'LAN',$icWifi),@($directButton,'Direct',$icWifi),@($usbButton,'USB',$icUsb))){
+  $b=$pair[0];$m=$pair[1];$g=$pair[2]
+  if($mode -eq $m){$b.BackColor=$blue;$b.ForeColor=[Drawing.Color]::White;$b.FlatAppearance.BorderSize=0;Set-Icon $b $g '#FFFFFF' 18}
+  else{$b.BackColor=[Drawing.Color]::FromArgb(246,249,253);$b.ForeColor=$ink;$b.FlatAppearance.BorderSize=1;Set-Icon $b $g '#1C2D46' 18}
+ }
+}
+function Run($action){
+ if($script:busy){return};$script:busy=$true
+ foreach($b in $buttons){$b.Enabled=$false};foreach($f in $fields){$f.Enabled=$false}
+ try{& $action}catch{Status '操作需要处理' $_.Exception.Message 'bad';Write-Log $_.Exception.Message}
+ finally{$script:busy=$false;foreach($b in $buttons){$b.Enabled=$true};foreach($f in $fields){$f.Enabled=$true}}
+}
+# ------------------------------------------------------- background tasks ---
+function New-TaskScript([string]$paramDecl,[string]$body){
+ return ('param('+$paramDecl+")`r`n"+$libText+"`r`n"+$body)
+}
+function Start-Task([string]$paramDecl,[string]$body,[object[]]$argList,[string]$apartment='MTA'){
+ $rs=[runspacefactory]::CreateRunspace()
+ $rs.ApartmentState=$apartment;$rs.ThreadOptions='ReuseThread';$rs.Open()
+ $ps=[powershell]::Create();$ps.Runspace=$rs
+ [void]$ps.AddScript((New-TaskScript $paramDecl $body))
+ foreach($a in $argList){[void]$ps.AddArgument($a)}
+ return [pscustomobject]@{PS=$ps;RS=$rs;Async=$ps.BeginInvoke()}
+}
+function Stop-Task($t){
+ if(-not $t){return}
+ try{$t.PS.Dispose()}catch{}
+ try{$t.RS.Close();$t.RS.Dispose()}catch{}
+}
+function Start-Bg([string]$kind,[string]$paramDecl,[string]$body,[object[]]$argList){
+ if($script:bgTask){return $false}
+ try{
+  $script:bgKind=$kind
+  $apt='MTA';if($kind -eq 'wordpush'){$apt='STA'}
+  $script:bgTask=Start-Task $paramDecl $body $argList $apt
+  $bgTimer.Start()
+  return $true
+ }catch{
+  $script:bgTask=$null
+  Status '操作需要处理' $_.Exception.Message 'bad';Write-Log $_.Exception.Message
+  if($script:busy){Set-UIBusy $false}
+  return $false
+ }
+}
+function Start-Poll([bool]$force){
+ if($script:pollTask -or $script:swTask){return}
+ try{
+  $script:pollTask=Start-Task '$cfg,$names,$driver,$lastMode,[bool]$force' $statusBody @($cfg,$names,$driver,$script:lastMode,$force)
+  $bgTimer.Start()
+ }catch{}
+}
+function Drain-WorkerLog {
+ if(-not $script:logQueue){return}
+ $item=$null;$n=0;$sep=[string][char]1
+ while($n -lt 40 -and $script:logQueue.TryDequeue([ref]$item)){
+  $s=[string]$item
+  if($s.StartsWith($sep+'STAGE'+$sep)){
+   $parts=$s.Split([char]1)
+   if($parts.Count -ge 4){try{Status $parts[2] $parts[3] 'info'}catch{}}
+  } else { Write-Log ('[后台] '+$s) }
+  $n++
+ }
+}
+function Set-UIBusy([bool]$busy){
+ $script:busy=$busy
+ foreach($b in $buttons){$b.Enabled=(-not $busy)}
+ foreach($f in $fields){$f.Enabled=(-not $busy)}
+ $cancelButton.Enabled=$busy
+}
+function Apply-StatusResult($res,[bool]$force){
+ if(-not $res -or -not $res.OK){
+  $msg=if($res -and $res.Error){[string]$res.Error}else{'状态检测未返回结果。'}
+  if($force -or -not $script:lastMode){Status '状态检测失败' $msg 'bad';Write-Log ('状态检测异常：'+$msg)}
+  return
+ }
+ $m=[string]$res.Mode
+ if($m){
+  if($res.Assess){
+   $script:lastMode=$m
+   Set-ModeButtons $m
+   Show-Assessment $m $res.Assess
+  }
+ } elseif($script:lastMode -ne '' -or $force){
+  $script:lastMode=''
+  Set-ModeButtons ''
+  $links=@($res.Links)
+  $txt=($links|ForEach-Object {$_.Alias+': '+$_.Ssid}) -join '；'
+  if(-not $txt){$txt='未发现已连接 Wi-Fi'}
+  Status '未识别为配置的 Wi-Fi' ($txt+"`r`n请检查 LAN Wi-Fi 和无线接口名称，可修改后保存。") 'warn'
+  Write-Log ('未识别为配置的 Wi-Fi：'+$txt)
+ }
+ if($res.Default){$selected.Text='Windows 默认：'+$res.Default}
+ if($null -ne $res.Legacy){Update-LegacyButton ([int]$res.Legacy)}
+}
+function Finish-Switch([bool]$success,[string]$message='',$assessment=$null,[string]$queue=''){
+ if($success){
+  $mode=$script:pendingMode
+  try {
+   if($queue){
+    Choose-Default $queue
+    $sd=Set-DefaultPrinter $queue
+    Write-Log $sd.Message
+    Start-WordPush $queue
+   }
+   if($assessment){Show-Assessment $mode $assessment}
+   Set-ModeButtons $mode
+   $script:lastMode=$mode
+  } catch {Status '连接已建立，但打印验证失败' $_.Exception.Message 'warn';Write-Log $_.Exception.Message}
+ } else {
+  if($message){Status '无线连接未完成' $message 'bad';Write-Log $message}
+  $script:lastMode=''
+ }
+ $script:pendingMode='';Set-UIBusy $false
+}
+function Begin-Switch([string]$mode){
+ if($script:busy){return}
+ if(-not $script:driverOK){
+  Status '未安装 Brother 官方驱动' '切换已取消：请先安装官方驱动；当前打印机配置保持原样。' 'warn'
+  Write-Log ('切换 '+$mode+' 被拦截：未安装官方驱动，未修改默认打印机或任何队列。')
+  return
+ }
+ try {
+  Save-Settings
+  $q=$names[$mode]
+  $idx=2;if($mode -eq 'Direct'){$idx=3}
+  $ssid=$cfg[$idx]
+  $script:pendingMode=$mode
+  Set-UIBusy $true
+  $script:target=$q;$selected.Text='目标队列：'+$q
+  Status '正在后台搜索并连接 Wi-Fi…' ('目标 SSID：'+$ssid+'；最多 6 轮扫描/连接。窗口可继续响应，可随时取消。') 'info'
+  Write-Log ('后台开始搜索并连接 '+$ssid)
+  $script:logQueue=New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]'
+  $script:swTask=Start-Task '$mode,$ssid,$alias,$cfg,$names,$driver,$logQueue' $switchBody @($mode,$ssid,$cfg[4],$cfg,$names,$driver,$script:logQueue)
+  $workerTimer.Start()
+ } catch {Status '操作需要处理' $_.Exception.Message 'bad';Write-Log $_.Exception.Message;Set-UIBusy $false}
+}
+function Handle-BgResult([string]$kind,$res,[string]$err){
+ switch($kind){
+  'status' {
+   if($err){Status '状态检测失败' $err 'bad';Write-Log ('状态检测异常：'+$err)}
+   else{Apply-StatusResult $res $true}
+   if($script:refreshBusy){$script:refreshBusy=$false;Set-UIBusy $false}
+  }
+  'usb' {
+   if($res -and $res.OK){
+    Choose-Default $res.Queue ([string]$res.Note)
+    $sd=Set-DefaultPrinter $res.Queue
+    Write-Log $sd.Message
+    Start-WordPush ([string]$res.Queue)
+    Set-ModeButtons 'USB'
+    Status 'USB 打印队列已选择' '请确认 USB 线已连接，打印测试页可验证实际出纸。' 'ok'
+   } else {
+    $msg=if($res -and $res.Error){[string]$res.Error}elseif($err){$err}else{'未找到 USB 队列。'}
+    Status '操作需要处理' $msg 'bad';Write-Log $msg
+   }
+   Set-UIBusy $false
+  }
+  'queue' {
+   if($res -and $res.OK){
+    Start-Process -FilePath rundll32.exe -ArgumentList ('printui.dll,PrintUIEntry /o /n "'+$res.Queue+'"')
+   } else {
+    $msg=if($res -and $res.Error){[string]$res.Error}elseif($err){$err}else{'无法确定打印队列。'}
+    Status '操作需要处理' $msg 'bad';Write-Log $msg
+   }
+   Set-UIBusy $false
+  }
+  'setup' {
+   if($res -and $res.OK){
+    Status '双模式配置成功' ([string]$res.Message) 'ok'
+    Write-Log ('自动配置完成：'+$res.Message)
+   } else {
+    $msg=if($res -and $res.Message){[string]$res.Message}elseif($err){$err}else{'配置失败。'}
+    Status '操作需要处理' $msg 'bad';Write-Log $msg
+   }
+   Set-UIBusy $false
+  }
+  'wordpush' {
+   if($res -and $res.OK){
+    $suffix='';if($res.Error){$suffix='（'+$res.Error+'）'}
+    if($res.Attached){
+     Write-Log ('已通知 Word：ActivePrinter '+$res.Before+' → '+$res.After+'；系统默认已确认='+$res.DefaultConfirmed)
+    } else {
+     Write-Log ('未找到运行中的 Word，跳过推送，重开 Word 即可读取新默认'+$suffix)
+    }
+   } else {
+    $m='无结果';if($res -and $res.Error){$m=[string]$res.Error}
+    Write-Log ('Word 推送任务异常：'+$m)
+   }
+  }
+  'diag' {
+   if($res -and $res.OK){
+    $extra=@('当前状态：'+$status.Text,'详情：'+$details.Text,$selected.Text,'--- 日志 ---',$log.Text)
+    try{[Windows.Forms.Clipboard]::SetText(($res.Report+"`r`n"+($extra -join "`r`n")));Write-Log '诊断信息已复制。'}catch{Status '复制失败' $_.Exception.Message 'bad'}
+   } else {
+    $msg=if($res -and $res.Error){[string]$res.Error}elseif($err){$err}else{'诊断失败。'}
+    Status '操作需要处理' $msg 'bad';Write-Log $msg
+   }
+   Set-UIBusy $false
+  }
+  'testcheck' {
+   if(-not $res -or -not $res.OK){
+    $msg=if($res -and $res.Error){[string]$res.Error}elseif($err){$err}else{'检查失败。'}
+    Status '操作需要处理' $msg 'bad';Write-Log $msg;Set-UIBusy $false;return
+   }
+   if($res.NeedConfirm){
+    $answer=[Windows.Forms.MessageBox]::Show($form,('网络尚未充分验证（'+$res.Headline+'）。仍向 '+$res.Queue+' 提交测试页？可能产生积压任务。'),'确认测试','YesNo','Warning')
+    if($answer -ne 'Yes'){Status '已取消测试页' ('未向 '+$res.Queue+' 提交测试页。') 'warn';Set-UIBusy $false;return}
+   }
+   $script:testQueue=$res.Queue
+   Start-Bg 'printtest' '$queue' $printBody @($res.Queue)
+  }
+  'printtest' {
+   $q=$script:testQueue
+   $rv=-1;$e2=''
+   if($res){$rv=[int]$res.ReturnValue;if($res.Error){$e2=[string]$res.Error}}
+   if($err){$e2=$err}
+   if($rv -ne 0){
+    $msg=if($rv -eq 5){'拒绝访问（5），请检查队列安全权限。'}else{'WMI 返回 '+$rv}
+    Write-Log ('测试页 WMI 失败：'+$msg)
+    if($e2){Write-Log $e2}
+    $answer=[Windows.Forms.MessageBox]::Show($form,($msg+"`r`n是否使用 Windows 打印界面备用提交？请先检查队列，避免重复任务。"),'备用打印','YesNo','Warning')
+    if($answer -eq 'Yes'){
+     Start-Process -FilePath rundll32.exe -ArgumentList ('printui.dll,PrintUIEntry /k /n "'+$q+'"')
+     Status '已请求 Windows 备用打印' ('目标：'+$q+'；请检查系统提示及打印队列，尚未确认提交。') 'warn'
+    } else {Status '测试页未确认提交' $msg 'bad'}
+    Set-UIBusy $false;return
+   }
+   Write-Log ('测试页已提交到 '+$q)
+   [void][Windows.Forms.MessageBox]::Show($form,'测试页已提交，请确认是否实际出纸。','打印测试页','OK','Information')
+   Set-UIBusy $false
+  }
+ }
+}
+# ---------------------------------------------------------------- form ------
+$form=New-Object Windows.Forms.Form
+$form.Text='Brother 打印助手  |  v1.8'
+$form.StartPosition='CenterScreen';$form.ClientSize=New-Object Drawing.Size(820,725)
+$form.MinimumSize=New-Object Drawing.Size(836,764);$form.MaximizeBox=$false
+$form.FormBorderStyle='FixedSingle';$form.AutoScaleMode='Dpi'
+$form.BackColor=[Drawing.Color]::FromArgb(241,245,250);$form.Font=New-Object Drawing.Font('Microsoft YaHei UI',10)
+$ink=[Drawing.Color]::FromArgb(28,45,70);$muted=[Drawing.Color]::FromArgb(85,101,124);$blue=[Drawing.Color]::FromArgb(30,99,181)
+function Label($parent,[string]$txt,[int]$x,[int]$y,[int]$w,[int]$h,[int]$size=10,[bool]$bold=$false){
+ $l=New-Object Windows.Forms.Label;$l.Text=$txt;$l.Location=New-Object Drawing.Point($x,$y);$l.Size=New-Object Drawing.Size($w,$h);$l.ForeColor=$ink
+ $style=[Drawing.FontStyle]::Regular;if($bold){$style=[Drawing.FontStyle]::Bold}
+ $l.Font=New-Object Drawing.Font('Microsoft YaHei UI',$size,$style);$parent.Controls.Add($l);return $l
+}
+function Panel($x,$y,$w,$h){
+ $p=New-Object Windows.Forms.Panel;$p.Location=New-Object Drawing.Point($x,$y);$p.Size=New-Object Drawing.Size($w,$h);$p.BackColor=[Drawing.Color]::White;$form.Controls.Add($p);return $p
+}
+function Button($parent,$txt,$x,$y,$w,$h,$primary=$false){
+ $b=New-Object Windows.Forms.Button;$b.Text=$txt;$b.Location=New-Object Drawing.Point($x,$y);$b.Size=New-Object Drawing.Size($w,$h)
+ $b.FlatStyle='Flat';$b.FlatAppearance.BorderSize=1;$b.FlatAppearance.BorderColor=[Drawing.Color]::FromArgb(208,219,232)
+ $b.ForeColor=$ink;$b.BackColor=[Drawing.Color]::FromArgb(246,249,253)
+ if($primary){$b.BackColor=$blue;$b.ForeColor=[Drawing.Color]::White;$b.FlatAppearance.BorderSize=0}
+ $b.Cursor=[Windows.Forms.Cursors]::Hand;$parent.Controls.Add($b);return $b
+}
+$icWifi=[string][char]0xE701;$icUsb=[string][char]0xE88E;$icRefresh=[string][char]0xE72C;$icSave=[string][char]0xE74E
+$icGear=[string][char]0xE713;$icPrint=[string][char]0xE749;$icList=[string][char]0xE8FD;$icDownload=[string][char]0xE896
+$icCopy=[string][char]0xE8C8;$icGlobe=[string][char]0xE774;$icPower=[string][char]0xE7E8
+$script:iconCache=@{}
+$script:iconFont='Segoe MDL2 Assets'
+try { $fc=New-Object Drawing.Text.InstalledFontCollection; if(-not (@($fc.Families | ForEach-Object { $_.Name }) -contains $script:iconFont)){ $script:iconFont='Segoe Fluent Icons' } } catch {}
+function Get-Icon([string]$glyph,[string]$hex,[int]$px=16){
+ $key=$glyph+'|'+$hex+'|'+$px
+ if($script:iconCache.ContainsKey($key)){return $script:iconCache[$key]}
+ try {
+  $bmp=New-Object Drawing.Bitmap($px,$px)
+  $g=[Drawing.Graphics]::FromImage($bmp)
+  $g.SmoothingMode='AntiAlias';$g.TextRenderingHint='AntiAliasGridFit';$g.Clear([Drawing.Color]::Transparent)
+  $f=New-Object Drawing.Font($script:iconFont,[float]($px*0.9),[Drawing.FontStyle]::Regular,[Drawing.GraphicsUnit]::Pixel)
+  $br=New-Object Drawing.SolidBrush([Drawing.ColorTranslator]::FromHtml($hex))
+  $sf=New-Object Drawing.StringFormat;$sf.Alignment='Center';$sf.LineAlignment='Center'
+  $g.DrawString($glyph,$f,$br,(New-Object Drawing.RectangleF(0,0,$px,$px)),$sf)
+  $f.Dispose();$br.Dispose();$sf.Dispose();$g.Dispose()
+  $script:iconCache[$key]=$bmp
+  return $bmp
+ } catch { return $null }
+}
+function Set-Icon($b,[string]$glyph,[string]$hex='#1C2D46',[int]$px=16){
+ $img=Get-Icon $glyph $hex $px
+ if($img){$b.Image=$img;$b.ImageAlign='MiddleLeft';$b.TextImageRelation='ImageBeforeText';$b.TextAlign='MiddleCenter';$b.Padding=New-Object Windows.Forms.Padding(2,0,0,0)}
+}
+$header=Label $form 'Brother 打印助手' 20 13 530 35 21 $true
+$sub=Label $form 'DCP-T725DW  ·  LAN / Wi-Fi Direct / USB  ·  主动扫描 / 自动重试' 23 53 565 23 10
+$sub.ForeColor=$muted
+$ver=Label $form 'V1.8' 700 40 100 22 11 $true;$ver.ForeColor=$blue;$ver.TextAlign='MiddleRight'
+$ghUrl='https://github.com/ltj-github/Brother_PrinterSwitch'
+$ghLink=New-Object Windows.Forms.LinkLabel
+$ghLink.Text='GitHub 项目与下载 ↗';$ghLink.Location=New-Object Drawing.Point(600,14);$ghLink.Size=New-Object Drawing.Size(200,22);$ghLink.TextAlign='MiddleRight'
+$ghLink.Font=New-Object Drawing.Font('Microsoft YaHei UI',10);$ghLink.LinkColor=$blue;$ghLink.ActiveLinkColor=$blue;$ghLink.LinkBehavior='HoverUnderline';$form.Controls.Add($ghLink)
+$ghLink.Add_LinkClicked({try{Start-Process $ghUrl}catch{}})
+$p1=Panel 20 88 780 151
+$status=Label $p1 '正在读取当前连接…' 15 10 750 34 14 $true
+$details=Label $p1 '检测实际 Wi-Fi 与 TCP 515；连通不等于物理打印完成。' 15 49 750 68 10
+$details.ForeColor=$muted
+$selected=Label $p1 '已选择：未指定' 15 120 750 25 10 $true
+$cancelButton=Button $p1 '取消连接' 650 10 112 30
+$cancelButton.BringToFront()
+$cancelButton.Enabled=$false
+$p2=Panel 20 250 780 105
+[void](Label $p2 '打印模式' 15 8 740 25 12 $true)
+$lanButton=Button $p2 '切换 LAN' 15 40 177 45 $true
+$directButton=Button $p2 '切换 Wi-Fi Direct' 205 40 177 45 $true
+$usbButton=Button $p2 'USB 有线' 395 40 177 45
+$refreshButton=Button $p2 '刷新检测' 585 40 177 45
+Set-Icon $usbButton $icUsb '#1C2D46' 18
+Set-Icon $refreshButton $icRefresh '#1C2D46' 18
+Set-ModeButtons ''
+$p3=Panel 20 366 780 174
+[void](Label $p3 '网络配置' 15 8 740 24 12 $true)
+$labels=@('LAN IP','Direct IP','LAN Wi-Fi','Direct Wi-Fi','无线接口')
+$fields=@()
+for($i=0;$i -lt 5;$i++){
+ $x=15;$y=40
+ if($i -eq 1){$x=395};if($i -eq 2){$y=77};if($i -eq 3){$x=395;$y=77};if($i -eq 4){$y=114}
+ [void](Label $p3 $labels[$i] $x ($y+3) 97 25 10)
+ $t=New-Object Windows.Forms.TextBox;$t.Location=New-Object Drawing.Point(($x+99),$y);$t.Size=New-Object Drawing.Size(265,27);$t.Text=$cfg[$i];$t.BorderStyle='FixedSingle';$p3.Controls.Add($t);$fields+=$t
+}
+$save=Button $p3 '保存设置' 395 112 177 37
+$setup=Button $p3 '自动配置' 585 112 177 37 $true
+Set-Icon $save $icSave '#1C2D46' 16
+Set-Icon $setup $icGear '#FFFFFF' 16
+$p4=Panel 20 551 780 48
+$test=Button $p4 '打印测试页' 15 7 177 34
+$queue=Button $p4 '打开打印队列' 205 7 177 34
+$download=Button $p4 '官方驱动下载 ↗' 395 7 177 34
+$wifiSettings=Button $p4 'Windows Wi-Fi 设置' 585 7 177 34
+Set-Icon $test $icPrint '#1C2D46' 16
+Set-Icon $queue $icList '#1C2D46' 16
+Set-Icon $download $icDownload '#1C2D46' 16
+Set-Icon $wifiSettings $icWifi '#1C2D46' 16
+$diag=Button $form '复制诊断信息' 20 607 230 34
+$webButton=Button $form '打开打印机网页' 260 607 230 34
+$legacyButton=Button $form '关闭 Windows 自动管理默认' 500 607 300 34
+Set-Icon $diag $icCopy '#1C2D46' 16
+Set-Icon $webButton $icGlobe '#1C2D46' 16
+Set-Icon $legacyButton $icPower '#1C2D46' 16
+Update-LegacyButton -1
+$log=New-Object Windows.Forms.TextBox;$log.Location=New-Object Drawing.Point(20,650);$log.Size=New-Object Drawing.Size(780,54);$log.Multiline=$true;$log.ReadOnly=$true;$log.ScrollBars='Vertical';$log.BackColor=[Drawing.Color]::White;$log.ForeColor=$muted;$log.BorderStyle='None';$form.Controls.Add($log)
+$buttons=@($lanButton,$directButton,$usbButton,$refreshButton,$save,$setup,$test,$queue,$download,$wifiSettings,$diag,$webButton,$legacyButton)
+$script:busy=$false;$script:target='';$script:lastMode='';$script:pendingMode='';$script:refreshBusy=$false
+$script:driverOK=$true
+$script:swTask=$null;$script:bgTask=$null;$script:pollTask=$null;$script:bgKind='';$script:logQueue=$null;$script:testQueue=''
+$script:workerTicking=$false;$script:bgTicking=$false
+$lanButton.Add_Click({Begin-Switch 'LAN'})
+$directButton.Add_Click({Begin-Switch 'Direct'})
+$usbButton.Add_Click({
+ if($script:busy){return}
+ if(-not $script:driverOK){Status '未安装 Brother 官方驱动' 'USB 检测已跳过：请先安装官方驱动；当前打印机配置保持原样。' 'warn';return}
+ Set-UIBusy $true
+ Status '正在查找 USB 打印队列…' '后台检查已安装的 Brother USB 队列。' 'info'
+ Start-Bg 'usb' '$names,$driver' $usbBody @($names,$driver)
+})
+$refreshButton.Add_Click({
+ if($script:busy){return}
+ try{Save-Settings}catch{Status '操作需要处理' $_.Exception.Message 'bad';Write-Log $_.Exception.Message;return}
+ Set-UIBusy $true
+ $script:refreshBusy=$true
+ Status '正在刷新检测…' '后台读取 Wi-Fi、路由与打印端口状态，窗口保持响应。' 'info'
+ if(-not (Start-Bg 'status' '$cfg,$names,$driver,$lastMode,[bool]$force' $statusBody @($cfg,$names,$driver,'',$true))){$script:refreshBusy=$false}
+})
+$save.Add_Click({Run {Save-Settings;Status '配置已保存' '若修改 IP，请点击自动配置以同步端口。';Write-Log '配置保存完成。'}})
+$setup.Add_Click({
+ if($script:busy){return}
+ if(-not $script:driverOK){
+  Status '未安装 Brother 官方驱动' '自动配置已取消：请先安装官方驱动，避免影响原本可用的 USB 打印。' 'warn'
+  Write-Log '自动配置被拦截：未安装官方驱动，未创建或修改任何打印机与端口。'
+  [void][Windows.Forms.MessageBox]::Show($form,("未检测到 Brother 官方打印驱动（"+$driver+"）。`r`n`r`n自动配置已取消，不会创建或修改任何打印机、端口或驱动。`r`n请先安装官方驱动后重试。"),'驱动未安装','OK','Warning')
+  return
+ }
+ try{Save-Settings}catch{Status '操作需要处理' $_.Exception.Message 'bad';Write-Log $_.Exception.Message;return}
+ Set-UIBusy $true
+ Status '正在配置 LAN / Direct 队列' '已有正确端口将复用；修改 IP 会创建新端口并更新本工具的队列。' 'info'
+ Start-Bg 'setup' '$cfg,$names,$driver,$setupCode' $setupBody @($cfg,$names,$driver,$setupCode)
+})
+$test.Add_Click({
+ if($script:busy){return}
+ try{Save-Settings}catch{Status '操作需要处理' $_.Exception.Message 'bad';Write-Log $_.Exception.Message;return}
+ Set-UIBusy $true
+ Status '正在检查打印条件…' '后台校验目标队列、Wi-Fi 模式与打印端口。' 'info'
+ Start-Bg 'testcheck' '$cfg,$names,$driver,$target' $testCheckBody @($cfg,$names,$driver,$script:target)
+})
+$queue.Add_Click({
+ if($script:busy){return}
+ Set-UIBusy $true
+ Start-Bg 'queue' '$cfg,$names,$driver,$target' $queueBody @($cfg,$names,$driver,$script:target)
+})
+$download.Add_Click({Start-Process 'https://support.brother.com/g/b/downloadtop.aspx?c=cn&lang=zh&prod=dcpt725dw_cn'})
+$wifiSettings.Add_Click({Start-Process 'ms-settings:network-wifi'})
+$webButton.Add_Click({
+ try {
+  $idx=0;if($script:lastMode -eq 'Direct'){$idx=1}
+  $ip=[string]$cfg[$idx]
+  $url='http://'+$ip+'/'
+  Write-Log ('打开打印机网页：'+$url)
+  Start-Process $url
+ } catch {Status '无法打开打印机网页' $_.Exception.Message 'bad';Write-Log $_.Exception.Message}
+})
+$legacyButton.Add_Click({
+ if($script:busy){return}
+ try {
+  $cur=Get-LegacyDefaultMode
+  if($cur -eq 1){
+   Update-LegacyButton 1
+   Status 'Windows 自动管理默认已关闭' '默认打印机不会再被 Windows 改成“上次使用”的打印机；如需恢复，请在 Windows 设置 → 蓝牙和其他设备 → 打印机和扫描仪 中重新打开该开关。' 'ok'
+   Write-Log 'Windows 自动管理默认已是关闭状态（LegacyDefaultPrinterMode=1），无需修改。'
+   return
+  }
+  $k=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows NT\CurrentVersion\Windows',$true)
+  if(-not $k){throw '无法以写入方式打开当前用户注册表项。'}
+  try { $k.SetValue('LegacyDefaultPrinterMode',1,[Microsoft.Win32.RegistryValueKind]::DWord) } finally { $k.Close() }
+  $now=Get-LegacyDefaultMode
+  if($now -ne 1){throw ('写入后读回为 '+$now+'，未确认成功。')}
+  Update-LegacyButton 1
+  Status '已关闭 Windows 自动管理默认打印机' 'LegacyDefaultPrinterMode 已写入 1 并读回验证。之后默认打印机只听本工具和手动设置，不再被 Windows 改成“上次使用”的那台。' 'ok'
+  Write-Log '已关闭 Windows 自动管理默认打印机：LegacyDefaultPrinterMode=1（已读回验证）。'
+  Start-Poll $false
+ } catch { Status '关闭失败' $_.Exception.Message 'bad'; Write-Log ('关闭 Windows 自动管理默认失败：'+$_.Exception.Message) }
+})
+$diag.Add_Click({
+ if($script:busy){return}
+ Set-UIBusy $true
+ Status '正在收集诊断信息…' '后台读取打印机队列与 TCP 515 状态。' 'info'
+ Start-Bg 'diag' '$cfg,$names,$driver' $diagBody @($cfg,$names,$driver)
+})
+# ------------------------------------------------------------------ timers --
+$bgTimer=New-Object Windows.Forms.Timer;$bgTimer.Interval=150
+$bgTimer.Add_Tick({
+ if($script:bgTicking){return}
+ $script:bgTicking=$true
+ try {
+  $t=$script:pollTask
+  if($t -and $t.Async.IsCompleted){
+   $script:pollTask=$null
+   $res=$null
+   try{$out=@($t.PS.EndInvoke($t.Async));if($out.Count -gt 0){$res=$out[$out.Count-1]}}catch{}
+   Stop-Task $t
+   try{Apply-StatusResult $res $false}catch{}
+  }
+  $t=$script:bgTask
+  if($t -and $t.Async.IsCompleted){
+   $script:bgTask=$null
+   $res=$null;$err=''
+   try{$out=@($t.PS.EndInvoke($t.Async));if($out.Count -gt 0){$res=$out[$out.Count-1]}}catch{$err=$_.Exception.Message}
+   Stop-Task $t
+   $kind=$script:bgKind;$script:bgKind=''
+   try{Handle-BgResult $kind $res $err}catch{Status '操作需要处理' $_.Exception.Message 'bad';Write-Log $_.Exception.Message;if($script:busy){Set-UIBusy $false}}
+  }
+  if(-not $script:bgTask -and -not $script:pollTask){$bgTimer.Stop()}
+ } finally {$script:bgTicking=$false}
+})
+$workerTimer=New-Object Windows.Forms.Timer;$workerTimer.Interval=200
+$workerTimer.Add_Tick({
+ if($script:workerTicking){return}
+ $t=$script:swTask
+ if(-not $t){$workerTimer.Stop();return}
+ $script:workerTicking=$true
+ try {
+  Drain-WorkerLog
+  if($t.Async.IsCompleted){
+   $workerTimer.Stop()
+   $res=$null;$err=''
+   try{$out=@($t.PS.EndInvoke($t.Async));if($out.Count -gt 0){$res=$out[$out.Count-1]}}catch{$err=$_.Exception.Message}
+   $script:swTask=$null
+   Stop-Task $t
+   Drain-WorkerLog
+   if($res -and $res.OK){
+    Write-Log '后台任务完成：Wi-Fi 与打印端口已验证。'
+    Finish-Switch $true '' $res.Assessment ([string]$res.Queue)
+   } else {
+    $msg=if($res -and $res.Message){[string]$res.Message}else{'后台任务未返回结果。'}
+    if($err){$msg+=' '+$err}
+    if($res -and $res.Assessment){try{Show-Assessment $script:pendingMode $res.Assessment}catch{}}
+    Finish-Switch $false $msg
+   }
+  }
+ } finally {$script:workerTicking=$false}
+})
+$timer=New-Object Windows.Forms.Timer;$timer.Interval=3000
+$timer.Add_Tick({
+ if($script:busy -or $script:bgTask -or $script:pollTask -or $script:swTask){return}
+ Start-Poll $false
+})
+$cancelButton.Add_Click({
+ if(-not $script:busy -or -not $script:swTask){return}
+ $workerTimer.Stop()
+ $task=$script:swTask;$script:swTask=$null
+ try {
+  $state=@($task.PS,$task.RS)
+  $cb=[System.AsyncCallback]{param($ar) $pair=$ar.AsyncState;try{$pair[0].EndStop($ar)}catch{};try{$pair[0].Dispose()}catch{};try{$pair[1].Close();$pair[1].Dispose()}catch{}}
+  $null=$task.PS.BeginStop($cb,$state)
+ } catch {try{$task.PS.Dispose()}catch{};try{$task.RS.Close();$task.RS.Dispose()}catch{}}
+ Drain-WorkerLog
+ Finish-Switch $false '用户已取消连接操作。'
+})
+$form.Add_FormClosing({param($s,$e)
+ $timer.Stop();$bgTimer.Stop();$workerTimer.Stop()
+ foreach($t in @($script:swTask,$script:bgTask,$script:pollTask)){if($t){try{$t.PS.BeginStop($null,$null)}catch{}}}
+ $script:swTask=$null;$script:bgTask=$null;$script:pollTask=$null
+})
+$form.Add_FormClosed({$timer.Stop();$timer.Dispose();$bgTimer.Stop();$bgTimer.Dispose();$workerTimer.Stop();$workerTimer.Dispose()})
+try {
+ $bitmap=New-Object Drawing.Bitmap(32,32);$g=[Drawing.Graphics]::FromImage($bitmap)
+ $g.Clear($blue);$g.FillRectangle([Drawing.Brushes]::White,8,3,16,11);$g.FillRectangle([Drawing.Brushes]::White,5,12,22,12)
+ $g.FillRectangle([Drawing.Brushes]::White,9,20,14,9);$g.DrawLine([Drawing.Pens]::SteelBlue,11,24,21,24);$g.Dispose()
+ $form.Icon=[Drawing.Icon]::FromHandle($bitmap.GetHicon())
+}catch{}
+$form.Add_Shown({
+ $script:driverOK=Test-DriverInstalled $driver
+ if(-not $script:driverOK){
+  Write-Log ('启动检测：未安装 Brother 官方打印驱动（'+$driver+'）。')
+  $msg="未检测到 Brother 官方打印驱动（"+$driver+"）。`r`n`r`n未安装官方驱动时继续使用本工具，可能导致原本可用的 USB 打印失效，且「自动配置」无法创建 LAN / Wi-Fi Direct 队列。`r`n`r`n建议先安装官方驱动后再使用。`r`n`r`n是(Y)：仍然继续使用（不推荐，自动配置与切换将被禁用）`r`n否(N)：打开官方驱动下载页并退出`r`n取消：退出程序"
+  $ans=[Windows.Forms.MessageBox]::Show($form,$msg,'Brother 打印助手 · 驱动检测','YesNoCancel','Warning','Button2')
+  if($ans -eq 'Yes'){
+   Write-Log '用户选择在未安装官方驱动的状态下继续：自动配置与切换已禁用，不会修改任何打印机与端口，USB 打印保持原样。'
+  } elseif($ans -eq 'No'){
+   Write-Log '用户选择安装驱动：打开官方下载页并退出。'
+   try { Start-Process 'https://support.brother.com/g/b/downloadtop.aspx?c=cn&lang=zh&prod=dcpt725dw_cn' } catch {}
+   $form.Close();return
+  } else {
+   Write-Log '用户选择退出：未安装官方驱动，程序退出，未做任何修改。'
+   $form.Close();return
+  }
+ } else {
+  Write-Log '启动检测：Brother 官方驱动已安装。'
+ }
+ Set-UIBusy $true
+ $script:refreshBusy=$true
+ if(-not (Start-Bg 'status' '$cfg,$names,$driver,$lastMode,[bool]$force' $statusBody @($cfg,$names,$driver,'',$true))){$script:refreshBusy=$false}
+ $timer.Start()
+})
+[void]$form.ShowDialog()
