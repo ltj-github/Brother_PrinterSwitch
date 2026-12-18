@@ -9,6 +9,10 @@ Windows 小工具（PowerShell 5.1 + WinForms）：在 Brother DCP-T725DW 的 **
 - **项目主页**：<https://github.com/ltj-github/Brother_PrinterSwitch>
 
 > 单文件 exe，无需安装，双击运行。建议先安装 Brother 官方驱动（Brother DCP-T725DW Printer）。
+>
+> **完整图文使用说明书**：[docs/使用说明.md](docs/使用说明.md)
+
+![主界面](docs/images/ui_v18.png)
 
 ## v1.8 功能
 
