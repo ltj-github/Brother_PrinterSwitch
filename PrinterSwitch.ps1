@@ -134,18 +134,39 @@ public class AaaLabel : Label {
   }
  }
 }
+public class UsbWatcher : NativeWindow {
+ public static event EventHandler Changed;
+ public void Hook(){
+  if(Handle==IntPtr.Zero){
+   var cp=new CreateParams(); cp.Caption="BtwUsbWatch";
+   CreateHandle(cp);
+  }
+ }
+ public void Unhook(){ try{ if(Handle!=IntPtr.Zero) DestroyHandle(); }catch{} }
+ protected override void WndProc(ref Message m){
+  if(m.Msg==0x0219){
+   int ev=m.WParam.ToInt32() & 0xFFFF;
+   if(ev==0x0007 || ev==0x8000 || ev==0x8004){
+    var h=Changed;
+    if(h!=null){ try{ h(null,EventArgs.Empty); }catch{} }
+   }
+  }
+  base.WndProc(ref m);
+ }
+}
 '@
 } catch {}
 $driver='Brother DCP-T725DW Printer'
 $names=@{LAN='Brother T725DW-LAN';Direct='Brother T725DW-Direct'}
 $cfgDir=Join-Path $env:LOCALAPPDATA 'BrotherPrinterSwitchEXE'
 $cfgPath=Join-Path $cfgDir 'config.json'
-$defaults=@('192.168.10.112','192.168.118.1','1117','DIRECT-ACDCP-T725DW_BRf6d0','WLAN')
+$defaults=@('192.168.10.112','192.168.118.1','1117','DIRECT-ACDCP-T725DW_BRf6d0','WLAN','0')
 $cfg=$defaults.Clone()
 try {
  $saved=Get-Content -LiteralPath $cfgPath -Raw | ConvertFrom-Json
- if($saved -is [array] -and $saved.Count -eq 5){for($i=0;$i -lt 5;$i++){if($saved[$i]){$cfg[$i]=[string]$saved[$i]}}}
+ if($saved -is [array] -and $saved.Count -ge 5 -and $saved.Count -le 6){for($i=0;$i -lt $saved.Count;$i++){if($saved[$i] -ne $null -and [string]$saved[$i] -ne ''){$cfg[$i]=[string]$saved[$i]}}}
 } catch {}
+$script:autoUsbOn=if($cfg.Count -ge 6 -and [string]$cfg[5] -eq '1'){'1'}else{'0'}
 try {
 Add-Type -TypeDefinition @'
 using System;
@@ -449,6 +470,44 @@ function Check-Queue([string]$mode){
  if(-not $p -or [string]$p.PrinterHostAddress -ne $cfg[$index] -or [string]$p.LprQueueName -ne 'BINARY_P1' -or [string]$p.Protocol -ne 'LPR'){throw '打印队列端口与 IP 设置不一致，请先自动配置。'}
  return $q.Name
 }
+# USB 三层判定：设备层(PnP) → 队列层(USB 端口 + 官方驱动或 Brother 名称) → 在线层(WorkOffline/PrinterStatus)
+function Get-UsbState {
+ $qs=@();$dev=$false;$err=''
+ try {
+  $all=@(Get-CimInstance Win32_Printer -ErrorAction Stop)
+  foreach($p in $all){
+   $port=[string]$p.PortName
+   if($port -notmatch '^USB\d+$'){continue}
+   $dn=[string]$p.DriverName;$nm=[string]$p.Name
+   $isBrother=($dn -eq $driver) -or ($nm -like '*Brother*') -or ($nm -like '*DCP-T725*') -or ($dn -like '*Brother*')
+   if(-not $isBrother){continue}
+   $off=[bool]$p.WorkOffline
+   $st=[int]$p.PrinterStatus
+   if($st -eq 7){$off=$true}
+   $official=($dn -eq $driver)
+   $rank=1;if($official){$rank=0}
+   $qs+=[pscustomobject]@{Name=$nm;Driver=$dn;Port=$port;Offline=$off;Status=$st;Official=$official;Rank=$rank}
+  }
+ } catch { $err=$_.Exception.Message }
+ if($qs.Count -eq 0){
+  try { $d=@(Get-CimInstance Win32_PnPEntity -Filter "PNPDeviceID LIKE 'USB\\VID_04F9%'" -ErrorAction Stop); if($d.Count -gt 0){$dev=$true} } catch {}
+ }
+ $sorted=@($qs | Sort-Object @{Expression={[bool]$_.Offline};Ascending=$true}, @{Expression={[int]$_.Rank};Ascending=$true}, @{Expression={$_.Name.Length};Ascending=$true}, @{Expression={$_.Name};Ascending=$true})
+ $best='';$online=$false;$offline=$false
+ if($sorted.Count -gt 0){
+  $best=[string]$sorted[0].Name
+  $online=(-not [bool]$sorted[0].Offline)
+  $offline=(-not $online)
+ }
+ return [pscustomobject]@{Device=$dev;Queues=$sorted;Count=$sorted.Count;Best=$best;Online=$online;Offline=$offline;Error=$err}
+}
+function Get-UsbHint($usb){
+ if(-not $usb){return ''}
+ if($usb.Online){return ('USB 打印机在线：'+$usb.Best)}
+ if(@($usb.Queues).Count -gt 0){return ('USB 队列离线：'+$usb.Best+'（请检查数据线或打印机电源）')}
+ if($usb.Device){return '已检测到 Brother USB 设备，但还没有可用的 USB 打印队列（请稍等系统安装驱动，或安装官方驱动）'}
+ return '未检测到 Brother USB 设备（请插上数据线并打开打印机电源）'
+}
 '@
 . ([scriptblock]::Create($libText))
 # ---------------------------------------------------------------- task bodies
@@ -542,12 +601,15 @@ $statusBody=@'
 try {
  $m=Get-Mode
  $links=@(Get-Links)
- $a=$null
- if($m -and ($force -or $m -ne $lastMode)){ $a=Assess $m }
+ $usb=Get-UsbState
  $def=Get-DefaultPrinterName
+ $um=''
+ if($usb.Online -and $usb.Best -and $def -eq $usb.Best){$um='USB'}
+ $a=$null
+ if($m -and ($force -or $m -ne $lastMode) -and $um -ne 'USB'){ $a=Assess $m }
  $lg=Get-LegacyDefaultMode
- return [pscustomobject]@{OK=$true;Mode=$m;Assess=$a;Links=$links;Default=$def;Legacy=$lg;Error=''}
-} catch { return [pscustomobject]@{OK=$false;Mode='';Assess=$null;Links=@();Default='';Legacy=-1;Error=$_.Exception.Message} }
+ return [pscustomobject]@{OK=$true;Mode=$m;Assess=$a;Links=$links;Default=$def;Legacy=$lg;Usb=$usb;UsbMode=$um;Error=''}
+} catch { return [pscustomobject]@{OK=$false;Mode='';Assess=$null;Links=@();Default='';Legacy=-1;Usb=$null;UsbMode='';Error=$_.Exception.Message} }
 '@
 $wordPushBody=@'
 function R([string]$reason,[string]$err=''){ return [pscustomobject]@{OK=$true;Queue=$queue;DefaultConfirmed=$confirmed;Default=$def;Attached=$false;Changed=$false;After='';Skipped=$true;Reason=$reason;Error=$err} }
@@ -623,15 +685,20 @@ try {
 '@
 $usbBody=@'
 try {
- try { Import-Module PrintManagement -ErrorAction SilentlyContinue } catch {}
- $u=@(Get-Printer|Where-Object {$_.DriverName -eq $driver -and $_.PortName -match '^USB\d+$'})
- if($u.Count -eq 0){throw '未发现 Brother 官方驱动的 USB 打印队列。请插上数据线并安装 USB 驱动。'}
- if($u.Count -gt 1){
-  $d=@($u|Where-Object {$_.PrinterStatus -eq 'Normal'})
-  if($d.Count -eq 1){$q=$d[0].Name}else{throw '发现多个 USB 队列，请在 Windows 打印机设置中确认正确的队列。'}
- } else {$q=$u[0].Name}
- return [pscustomobject]@{OK=$true;Queue=$q;Note='';Error=''}
-} catch { return [pscustomobject]@{OK=$false;Queue='';Error=$_.Exception.Message} }
+ $s=Get-UsbState
+ if($s.Online){
+  $note=''
+  if(@($s.Queues).Count -gt 1){$note=('检测到 '+@($s.Queues).Count+' 个 Brother USB 队列，已选优先队列：'+$s.Best+'（官方驱动优先、在线优先）')}
+  return [pscustomobject]@{OK=$true;Queue=$s.Best;Phase='ready';State=$s;Note=$note;Error=''}
+ }
+ if(@($s.Queues).Count -gt 0){
+  return [pscustomobject]@{OK=$false;Queue=$s.Best;Phase='offline';State=$s;Note='';Error=('USB 打印队列存在但打印机离线：'+$s.Best+'。请检查数据线、打印机电源与面板提示，未修改默认打印机。')}
+ }
+ if($s.Device){
+  return [pscustomobject]@{OK=$false;Queue='';Phase='noqueue';State=$s;Note='';Error='已检测到 Brother USB 设备，但没有可用的 USB 打印队列。请稍等系统完成驱动安装，或安装 Brother 官方驱动后重试。'}
+ }
+ return [pscustomobject]@{OK=$false;Queue='';Phase='nodevice';State=$s;Note='';Error='未检测到 Brother USB 设备。请插上 USB 数据线并打开打印机电源后重试。'}
+} catch { return [pscustomobject]@{OK=$false;Queue='';Phase='error';State=$null;Note='';Error=$_.Exception.Message} }
 '@
 $queueBody=@'
 try {
@@ -643,9 +710,9 @@ try {
   if($m){$q=Check-Queue $m}
   elseif($target){$q=$target}
   else{
-   $u=@(Get-Printer|Where-Object {$_.DriverName -eq $driver -and $_.PortName -match '^USB\d+$'})
-   if($u.Count -eq 0){throw '未发现 Brother 官方驱动的 USB 打印队列。'}
-   $q=$u[0].Name
+   $u=Get-UsbState
+   if(-not $u.Best){throw '未找到可用的 Brother USB 打印队列。'}
+   $q=$u.Best
   }
  }
  return [pscustomobject]@{OK=$true;Queue=$q;Error=''}
@@ -661,12 +728,9 @@ try {
   if($m){$q=Check-Queue $m}
   elseif($target){$q=$target}
   else{
-   $u=@(Get-Printer|Where-Object {$_.DriverName -eq $driver -and $_.PortName -match '^USB\d+$'})
-   if($u.Count -eq 0){throw '未发现 Brother 官方驱动的 USB 打印队列。请插上数据线并安装 USB 驱动。'}
-   if($u.Count -gt 1){
-    $d=@($u|Where-Object {$_.PrinterStatus -eq 'Normal'})
-    if($d.Count -eq 1){$q=$d[0].Name}else{throw '发现多个 USB 队列，请在 Windows 打印机设置中确认正确的队列。'}
-   } else {$q=$u[0].Name}
+   $u=Get-UsbState
+   if(-not $u.Best){throw ('未找到可用的 Brother USB 打印队列：'+$u.Error)}
+   $q=$u.Best
   }
  }
  $m=Get-Mode
@@ -678,6 +742,9 @@ try {
  }
  $p=Get-CimInstance Win32_Printer|Where-Object {$_.Name -eq $q}|Select-Object -First 1
  if(-not $p){throw '所选打印队列已不存在。'}
+ if($q -notin @($names.LAN,$names.Direct)){
+  if([bool]$p.WorkOffline -or [int]$p.PrinterStatus -eq 7){$need=$true;$head='USB 打印机当前离线'}
+ }
  return [pscustomobject]@{OK=$true;Queue=$q;NeedConfirm=$need;Headline=$head;Error=''}
 } catch { return [pscustomobject]@{OK=$false;Queue='';NeedConfirm=$false;Headline='';Error=$_.Exception.Message} }
 '@
@@ -722,10 +789,11 @@ try {
 $diagBody=@'
 try {
  try { Import-Module PrintManagement,CimCmdlets,NetTCPIP -ErrorAction SilentlyContinue } catch {}
- $report=@('Brother V2.1',(Get-Date).ToString(),($cfg -join ' | '))
+ $report=@('Brother V2.2',(Get-Date).ToString(),($cfg -join ' | '))
  try { $report+= (Get-Printer | Format-Table Name,DriverName,PortName -AutoSize | Out-String) } catch { $report+=('Get-Printer 失败：'+$_.Exception.Message) }
  try { $report+= (Get-PrinterDriver | Where-Object {$_.Name -like '*Brother*'} | Format-Table Name | Out-String) } catch {}
  try { $report+= (Test-NetConnection $cfg[0] -Port 515 -WarningAction SilentlyContinue | Format-List * | Out-String) } catch { $report+=('Test-NetConnection 失败：'+$_.Exception.Message) }
+ try { $u=Get-UsbState; $report+=('USB 状态：Device='+$u.Device+' Online='+$u.Online+' Best='+$u.Best+' Count='+$u.Count+' Queues='+(($u.Queues|ForEach-Object { $_.Name+'|'+$_.Driver+'|'+$_.Port+'|offline='+$_.Offline }) -join ' ; ')) } catch { $report+=('USB 检测失败：'+$_.Exception.Message) }
  return [pscustomobject]@{OK=$true;Report=($report -join "`r`n");Error=''}
 } catch { return [pscustomobject]@{OK=$false;Report='';Error=$_.Exception.Message} }
 '@
@@ -740,6 +808,7 @@ function Save-Settings {
  if($new[0] -eq $new[1]){throw 'LAN 与直连 IP 不应相同。'}
  for($i=2;$i -lt 5;$i++){if(-not $new[$i] -or $new[$i] -match '["\x00-\x1f]'){throw '请填写有效的 Wi-Fi 名称和接口名。'}}
  if($new[2] -ceq $new[3]){throw '两个 Wi-Fi 名称不能相同。'}
+ $new+= [string]$script:autoUsbOn
  $script:cfg=$new
  [void](New-Item -ItemType Directory -Path $cfgDir -Force)
  $cfg|ConvertTo-Json -Compress|Set-Content -LiteralPath $cfgPath -Encoding UTF8
@@ -791,6 +860,56 @@ function Update-ModeBadge([string]$mode){
   elseif($mode -eq 'USB'){$modeBadge.CenterText='USB';$modeBadge.BackColor=$violet}
   else{$modeBadge.CenterText='未连接';$modeBadge.BackColor=$slate}
   $modeBadge.Invalidate()
+ } catch {}
+}
+function Update-UsbUI($usb,[string]$um){
+ try {
+  $txt='USB 未连接';$fg=$ink
+  if($um -eq 'USB'){$txt='USB 有线 · 已连接'}
+  elseif($usb -and $usb.Online){$txt='USB 有线 · 已连接'}
+  elseif($usb -and @($usb.Queues).Count -gt 0){$txt='USB 有线 · 离线';$fg=[Drawing.Color]::FromArgb(172,92,15)}
+  elseif($usb -and $usb.Device){$txt='USB 有线 · 未就绪';$fg=[Drawing.Color]::FromArgb(172,92,15)}
+  if($usbButton.Text -ne $txt){
+   $usbButton.Text=$txt
+   try{Update-Layout}catch{}
+  }
+  if($um -ne 'USB'){
+   $cur=$usbButton.ForeColor
+   if($cur.R -ne $fg.R -or $cur.G -ne $fg.G -or $cur.B -ne $fg.B){$usbButton.ForeColor=$fg}
+  }
+  $usbButton.Invalidate()
+ } catch {}
+}
+function Update-AutoUsbButton {
+ try {
+  if($script:autoUsbOn -eq '1'){$autoUsb.Text='插入 USB 自动切换：已开启（拔出后切回上次模式）';$autoUsb.ForeColor=[Drawing.Color]::FromArgb(12,120,96)}
+  else{$autoUsb.Text='插入 USB 自动切换：已关闭（点击开启）';$autoUsb.ForeColor=$ink}
+  try{Update-Layout}catch{}
+ } catch {}
+}
+function Check-AutoUsb($usb,[string]$prevMode){
+ try {
+  $cur='none'
+  if($usb){
+   if($usb.Online){$cur='online'}
+   elseif(@($usb.Queues).Count -gt 0){$cur='offline'}
+   elseif($usb.Device){$cur='noqueue'}
+  }
+  $prevAuto=[string]$script:usbAutoLast
+  $script:usbAutoLast=$cur
+  if($script:autoUsbOn -ne '1'){return}
+  if($cur -eq $prevAuto){return}
+  if($cur -eq 'online' -and $prevAuto -ne 'online' -and -not $script:busy -and $prevMode -in @('LAN','Direct')){
+   $script:prevWifiMode=$prevMode
+   Write-Log ('检测到 USB 已插入且队列在线（'+[string]$usb.Best+'），自动切换到 USB 打印。')
+   Set-UIBusy $true
+   Status '正在切换到 USB 打印…' ('检测到 USB 已连接：'+[string]$usb.Best+'；自动切换中，可随时取消。') 'info'
+   Start-Bg 'usb' '$names,$driver' $usbBody @($names,$driver)
+  } elseif($prevAuto -eq 'online' -and $cur -ne 'online' -and $prevMode -eq 'USB' -and $script:prevWifiMode -and -not $script:busy){
+   $t=[string]$script:prevWifiMode
+   Write-Log ('USB 已断开，自动切回上次模式：'+$t)
+   Begin-Switch $t
+  }
  } catch {}
 }
 function Set-ModeButtons([string]$mode){
@@ -847,6 +966,13 @@ function Start-Poll([bool]$force){
   $bgTimer.Start()
  }catch{}
 }
+function On-UsbChanged {
+ try {
+  if($script:busy -or $script:swTask -or $script:bgTask -or $script:pollTask){$script:usbPending=$true;return}
+  Write-Log '检测到 USB 设备变化，正在刷新状态…'
+  Start-Poll $true
+ } catch {}
+}
 function Drain-WorkerLog {
  if(-not $script:logQueue){return}
  $item=$null;$n=0;$sep=[string][char]1
@@ -872,23 +998,39 @@ function Apply-StatusResult($res,[bool]$force){
   return
  }
  $m=[string]$res.Mode
- if($m){
+ $usb=$res.Usb
+ $um=[string]$res.UsbMode
+ $prev=[string]$script:lastMode
+ if($um -eq 'USB' -and $usb -and $usb.Online){
+  if($prev -ne 'USB' -or $force){
+   $script:lastMode='USB'
+   Set-ModeButtons 'USB'
+   Status 'USB 有线已就绪' ('在线校验通过：'+[string]$usb.Best+'。可点「打印测试页」确认实际出纸。') 'ok'
+   if($prev -ne 'USB'){Write-Log ('当前默认打印机为在线 USB 队列：'+[string]$usb.Best)}
+  }
+ } elseif($m){
   if($res.Assess){
    $script:lastMode=$m
    Set-ModeButtons $m
    Show-Assessment $m $res.Assess
   }
- } elseif($script:lastMode -ne '' -or $force){
+ } elseif($prev -ne '' -or $force){
   $script:lastMode=''
   Set-ModeButtons ''
   $links=@($res.Links)
   $txt=($links|ForEach-Object {$_.Alias+': '+$_.Ssid}) -join '；'
   if(-not $txt){$txt='未发现已连接 Wi-Fi'}
-  Status '未识别为配置的 Wi-Fi' ($txt+"`r`n请检查 LAN Wi-Fi 和无线接口名称，可修改后保存。") 'warn'
+  $hint=''
+  if($usb -and $usb.Online){$hint="`r`n已检测到在线 USB 队列："+[string]$usb.Best+'，点击「USB 有线」即可切换。'}
+  elseif($usb -and @($usb.Queues).Count -gt 0){$hint="`r`nUSB 队列当前离线："+[string]$usb.Best+'。'}
+  elseif($usb -and $usb.Device){$hint="`r`n已检测到 Brother USB 设备，但尚未就绪（没有可用的 USB 队列）。"}
+  Status '未识别为配置的 Wi-Fi' ($txt+$hint+"`r`n请检查 LAN Wi-Fi 和无线接口名称，可修改后保存。") 'warn'
   Write-Log ('未识别为配置的 Wi-Fi：'+$txt)
  }
+ Update-UsbUI $usb $um
  if($res.Default){$selected.Text='Windows 默认：'+$res.Default}
  if($null -ne $res.Legacy){Update-LegacyButton ([int]$res.Legacy)}
+ Check-AutoUsb $usb $prev
 }
 function Finish-Switch([bool]$success,[string]$message='',$assessment=$null,[string]$queue=''){
  if($success){
@@ -944,18 +1086,24 @@ function Handle-BgResult([string]$kind,$res,[string]$err){
    if($script:refreshBusy){$script:refreshBusy=$false;Set-UIBusy $false}
   }
   'usb' {
+   if($res -and $res.State){$script:usbState=$res.State}
    if($res -and $res.OK){
-    Choose-Default $res.Queue ([string]$res.Note)
-    $sd=Set-DefaultPrinter $res.Queue
+    if($script:lastMode -in @('LAN','Direct')){$script:prevWifiMode=$script:lastMode}
+    Choose-Default ([string]$res.Queue) ([string]$res.Note)
+    $sd=Set-DefaultPrinter ([string]$res.Queue)
     Write-Log $sd.Message
     Start-WordPush ([string]$res.Queue)
     Set-ModeButtons 'USB'
+    $script:lastMode='USB'
+    Update-UsbUI $res.State 'USB'
     Update-Steps 3
-    Status 'USB 打印队列已选择' '请确认 USB 线已连接，打印测试页可验证实际出纸。' 'ok'
+    Status 'USB 打印队列已选择' ('在线校验通过：'+[string]$res.Queue+'。可点「打印测试页」确认实际出纸。') 'ok'
+    Write-Log ('USB 切换完成：'+[string]$res.Queue+'（在线校验通过）')
    } else {
     Update-Steps 0
-    $msg=if($res -and $res.Error){[string]$res.Error}elseif($err){$err}else{'未找到 USB 队列。'}
-    Status '操作需要处理' $msg 'bad';Write-Log $msg
+    $msg=if($res -and $res.Error){[string]$res.Error}elseif($err){$err}else{'USB 队列检查失败。'}
+    Status 'USB 未就绪' $msg 'warn';Write-Log ('USB 检查：'+$msg)
+    try{Update-UsbUI $res.State ''}catch{}
    }
    Set-UIBusy $false
   }
@@ -1018,7 +1166,7 @@ function Handle-BgResult([string]$kind,$res,[string]$err){
     Status '操作需要处理' $msg 'bad';Write-Log $msg;Set-UIBusy $false;return
    }
    if($res.NeedConfirm){
-    $answer=[Windows.Forms.MessageBox]::Show($form,('网络尚未充分验证（'+$res.Headline+'）。仍向 '+$res.Queue+' 提交测试页？可能产生积压任务。'),'确认测试','YesNo','Warning')
+    $answer=[Windows.Forms.MessageBox]::Show($form,('当前状态未充分验证（'+$res.Headline+'）。仍向 '+$res.Queue+' 提交测试页？可能产生积压任务。'),'确认测试','YesNo','Warning')
     if($answer -ne 'Yes'){Status '已取消测试页' ('未向 '+$res.Queue+' 提交测试页。') 'warn';Set-UIBusy $false;return}
    }
    $script:testQueue=$res.Queue
@@ -1048,7 +1196,7 @@ function Handle-BgResult([string]$kind,$res,[string]$err){
 }
 # ---------------------------------------------------------------- form ------
 $form=New-Object Windows.Forms.Form
-$form.Text='Brother 打印助手  |  v2.1'
+$form.Text='Brother 打印助手  |  v2.2'
 $form.StartPosition='CenterScreen'
 $form.FormBorderStyle='Sizable';$form.MaximizeBox=$true;$form.MinimizeBox=$true
 $form.AutoScaleMode='None'
@@ -1176,7 +1324,7 @@ $ghi=Get-GhIcon 18 'ink';if($ghi){$ghLink.Image=$ghi}
 $ghLink.Add_Click({try{Start-Process $ghUrl}catch{}})
 $form.Controls.Add($ghLink)
 $ver=New-Object RoundPanel
-$ver.Radius=10;$ver.DrawBorder=$false;$ver.BackColor=[Drawing.Color]::FromArgb(232,241,252);$ver.ForeColor=$blue;$ver.CenterText='V2.1'
+$ver.Radius=10;$ver.DrawBorder=$false;$ver.BackColor=[Drawing.Color]::FromArgb(232,241,252);$ver.ForeColor=$blue;$ver.CenterText='V2.2'
 $ver.Font=New-Object Drawing.Font('Microsoft YaHei UI',9,[Drawing.FontStyle]::Bold)
 $form.Controls.Add($ver)
 # ---- status card ----
@@ -1273,6 +1421,8 @@ $save=Button $p3 '保存设置' 420 98 180 34
 $setup=Button $p3 '自动配置' 610 98 190 34 $true
 Set-Icon $save $icSave '#1C2D46' 16
 Set-Icon $setup $icGear '#FFFFFF' 16
+$autoUsb=Button $p3 '插入 USB 自动切换：已关闭' 15 132 400 34
+Update-AutoUsbButton
 # ---- auxiliary actions ----
 $p4=Panel 20 506 840 46
 $test=Button $p4 '打印测试页' 15 6 190 34
@@ -1320,7 +1470,7 @@ function Update-Layout([bool]$initial=$false){
   $ghW=[Math]::Max(172,((Measure-TextW $ghLink.Text $ghLink.Font)+18+6+30))
   $ghH=[Math]::Max(32,((Measure-LineH $ghLink.Font)+12))
   $ghLink.Location=New-Object Drawing.Point(($W-$M-$ghW),12);$ghLink.Size=New-Object Drawing.Size($ghW,$ghH)
-  $verW=[Math]::Max(54,((Measure-TextW 'V2.1' $ver.Font)+22))
+  $verW=[Math]::Max(54,((Measure-TextW 'V2.2' $ver.Font)+22))
   $ver.Location=New-Object Drawing.Point(($W-$M-$verW),(12+$ghH+6));$ver.Size=New-Object Drawing.Size($verW,22)
   # status card (auto height: never clips wrapped text)
   $leftW=$cw-256;if($leftW -lt 220){$leftW=220}
@@ -1362,8 +1512,8 @@ function Update-Layout([bool]$initial=$false){
   $p3Top=$y+$advH+6
   $tbH=[Math]::Max(27,((Measure-LineH $fields[0].Font)+8))
   $rowPitch=$tbH+8
-  $r0=$row2;$r1=$r0+$rowPitch;$r2=$r1+$rowPitch
-  $p3H=[Math]::Max(($r2-3+$hBtnSm+12),($r2+$tbH+14))
+  $r0=$row2;$r1=$r0+$rowPitch;$r2=$r1+$rowPitch;$r3=$r2+$rowPitch
+  $p3H=[Math]::Max(($r3-3+$hBtnSm+12),($r2+$tbH+14))
   $script:advDelta=$p3H+6
   $colGap=20;$colW=[int][Math]::Floor(($cw-30-$colGap)/2)
   $lx=15;$rx=15+$colW+$colGap
@@ -1379,8 +1529,9 @@ function Update-Layout([bool]$initial=$false){
   }
   $setupW=[int][Math]::Max(150,[Math]::Min(190,($colW*0.5)))
   $saveW=$colW-10-$setupW
-  $save.SetBounds($rx,($r2-3),$saveW,$hBtnSm)
-  $setup.SetBounds(($rx+$saveW+10),($r2-3),$setupW,$hBtnSm)
+  $autoUsb.SetBounds($lx,($r3-3),$colW,$hBtnSm)
+  $save.SetBounds($rx,($r3-3),$saveW,$hBtnSm)
+  $setup.SetBounds(($rx+$saveW+10),($r3-3),$setupW,$hBtnSm)
   $p3.Location=New-Object Drawing.Point($M,$p3Top);$p3.Size=New-Object Drawing.Size($cw,$p3H)
   $p3.Visible=$open
   $p3Title.SetBounds(15,8,200,$hTitle)
@@ -1453,9 +1604,10 @@ if($script:minCh -gt 0){
 $script:layoutReady=$true
 $form.Add_Resize({if($script:layoutReady -and -not $script:inLayout){Update-Layout}})
 
-$buttons=@($lanButton,$directButton,$usbButton,$refreshButton,$save,$setup,$test,$queue,$download,$wifiSettings,$diag,$webButton,$legacyButton)
+$buttons=@($lanButton,$directButton,$usbButton,$refreshButton,$save,$setup,$autoUsb,$test,$queue,$download,$wifiSettings,$diag,$webButton,$legacyButton)
 $script:busy=$false;$script:target='';$script:lastMode='';$script:pendingMode='';$script:refreshBusy=$false
 $script:driverOK=$true
+$script:usbState=$null;$script:usbAutoLast='';$script:prevWifiMode='';$script:usbPending=$false;$script:usbWatch=$null;$script:usbDebounce=$null
 $script:swTask=$null;$script:bgTask=$null;$script:pollTask=$null;$script:bgKind='';$script:logQueue=$null;$script:testQueue=''
 $script:workerTicking=$false;$script:bgTicking=$false
 $lanButton.Add_Click({Begin-Switch 'LAN'})
@@ -1464,8 +1616,25 @@ $usbButton.Add_Click({
  if($script:busy){return}
  if(-not $script:driverOK){Status '未安装 Brother 官方驱动' 'USB 检测已跳过：请先安装官方驱动；当前打印机配置保持原样。' 'warn';return}
  Set-UIBusy $true
- Status '正在查找 USB 打印队列…' '后台检查已安装的 Brother USB 队列。' 'info'
+ Update-Steps 1
+ Status '正在检查 USB 连接…' '后台按「设备层 → 队列层 → 在线层」检查 USB 打印机。' 'info'
  Start-Bg 'usb' '$names,$driver' $usbBody @($names,$driver)
+})
+$autoUsb.Add_Click({
+ if($script:busy){return}
+ try {
+  $script:autoUsbOn=if($script:autoUsbOn -eq '1'){'0'}else{'1'}
+  if($script:cfg.Count -lt 6){$script:cfg+=$script:autoUsbOn}else{$script:cfg[5]=$script:autoUsbOn}
+  Update-AutoUsbButton
+  try { [void](New-Item -ItemType Directory -Path $cfgDir -Force); $script:cfg|ConvertTo-Json -Compress|Set-Content -LiteralPath $cfgPath -Encoding UTF8 } catch {}
+  if($script:autoUsbOn -eq '1'){
+   Status '已开启插入 USB 自动切换' '插入 USB 线并检测到在线队列时自动切到 USB；拔出后切回上次的 LAN / Direct 模式。' 'ok'
+   Write-Log '设置变更：插入 USB 自动切换已开启。'
+  } else {
+   Status '已关闭插入 USB 自动切换' '插拔 USB 线只会刷新状态，不会自动改变默认打印机。' 'ok'
+   Write-Log '设置变更：插入 USB 自动切换已关闭。'
+  }
+ } catch { Status '操作需要处理' $_.Exception.Message 'bad';Write-Log $_.Exception.Message }
 })
 $refreshButton.Add_Click({
  if($script:busy){return}
@@ -1552,6 +1721,10 @@ $bgTimer.Add_Tick({
    try{$out=@($t.PS.EndInvoke($t.Async));if($out.Count -gt 0){$res=$out[$out.Count-1]}}catch{}
    Stop-Task $t
    try{Apply-StatusResult $res $false}catch{}
+   if($script:usbPending -and -not $script:busy -and -not $script:swTask -and -not $script:bgTask){
+    $script:usbPending=$false
+    Start-Poll $true
+   }
   }
   $t=$script:bgTask
   if($t -and $t.Async.IsCompleted){
@@ -1611,10 +1784,14 @@ $cancelButton.Add_Click({
 })
 $form.Add_FormClosing({param($s,$e)
  $timer.Stop();$bgTimer.Stop();$workerTimer.Stop()
+ try{if($script:usbDebounce){$script:usbDebounce.Stop()}}catch{}
+ try{if($script:usbWatch){$script:usbWatch.Unhook()}}catch{}
  foreach($t in @($script:swTask,$script:bgTask,$script:pollTask)){if($t){try{$t.PS.BeginStop($null,$null)}catch{}}}
  $script:swTask=$null;$script:bgTask=$null;$script:pollTask=$null
 })
-$form.Add_FormClosed({$timer.Stop();$timer.Dispose();$bgTimer.Stop();$bgTimer.Dispose();$workerTimer.Stop();$workerTimer.Dispose()})
+$form.Add_FormClosed({$timer.Stop();$timer.Dispose();$bgTimer.Stop();$bgTimer.Dispose();$workerTimer.Stop();$workerTimer.Dispose()
+ try{if($script:usbDebounce){$script:usbDebounce.Stop();$script:usbDebounce.Dispose()}}catch{}
+})
 try {
  $bitmap=New-Object Drawing.Bitmap(32,32);$g=[Drawing.Graphics]::FromImage($bitmap)
  $g.Clear($blue);$g.FillRectangle([Drawing.Brushes]::White,8,3,16,11);$g.FillRectangle([Drawing.Brushes]::White,5,12,22,12)
@@ -1640,6 +1817,15 @@ $form.Add_Shown({
  } else {
   Write-Log '启动检测：Brother 官方驱动已安装。'
  }
+ try {
+  $script:usbWatch=New-Object UsbWatcher
+  $script:usbWatch.Hook()
+  $script:usbDebounce=New-Object Windows.Forms.Timer;$script:usbDebounce.Interval=1600
+  $script:usbDebounce.Add_Tick({try{$script:usbDebounce.Stop();On-UsbChanged}catch{}})
+  [UsbWatcher]::add_Changed({try{$script:usbDebounce.Stop();$script:usbDebounce.Start()}catch{}})
+  Write-Log '已启用 USB 插拔监听（WM_DEVICECHANGE，去抖 1.6 秒）。'
+ } catch { Write-Log ('USB 插拔监听启用失败：'+$_.Exception.Message) }
+ if($script:autoUsbOn -eq '1'){Write-Log '设置：插入 USB 自动切换已开启。'}
  Set-UIBusy $true
  $script:refreshBusy=$true
  if(-not (Start-Bg 'status' '$cfg,$names,$driver,$lastMode,[bool]$force' $statusBody @($cfg,$names,$driver,'',$true))){$script:refreshBusy=$false}

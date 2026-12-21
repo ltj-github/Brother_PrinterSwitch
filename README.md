@@ -1,10 +1,10 @@
-# Brother 打印助手 · Brother PrinterSwitch v2.1
+# Brother 打印助手 · Brother PrinterSwitch v2.2
 
 Windows 小工具（PowerShell 5.1 + WinForms）：在 Brother DCP-T725DW 的 **LAN / Wi-Fi Direct / USB** 三种打印方式之间一键切换，自动配置两个 LPR 打印队列，并在切换成功后通知已打开的 Word 跟随新打印机。
 
 ## 下载
 
-- **v2.1 直接下载**：[`dist/Brother_PrinterSwitch_v2.1.exe`](https://github.com/ltj-github/Brother_PrinterSwitch/raw/main/dist/Brother_PrinterSwitch_v2.1.exe)
+- **v2.2 直接下载**：[`dist/Brother_PrinterSwitch_v2.2.exe`](https://github.com/ltj-github/Brother_PrinterSwitch/raw/main/dist/Brother_PrinterSwitch_v2.2.exe)
 - **Releases 页面**：<https://github.com/ltj-github/Brother_PrinterSwitch/releases>
 - **项目主页**：<https://github.com/ltj-github/Brother_PrinterSwitch>
 
@@ -12,7 +12,15 @@ Windows 小工具（PowerShell 5.1 + WinForms）：在 Brother DCP-T725DW 的 **
 >
 > **完整图文使用说明书**：[docs/使用说明.md](docs/使用说明.md)
 
-![主界面](docs/images/ui_v21.png)
+![主界面](docs/images/ui_v22.png)
+
+## v2.2 功能
+
+- **USB 三层判定（v2.2 新增）**：点击「USB 有线」或刷新时按「设备层（PnP 是否有 Brother USB 设备 `USB\VID_04F9`）→ 队列层（USB 端口 + 官方驱动或 Brother 名称，兼容 IPP 类驱动）→ 在线层（`WorkOffline` / `PrinterStatus`）」检查。离线队列不再报「已选择」，改为黄色警告并保持默认打印机不变；多个 USB 队列按「在线优先 → 官方驱动优先 → 名称更短」排序取用。
+- **USB 并入模式模型（v2.2 新增）**：默认打印机是在线的 Brother USB 队列时，徽章与按钮高亮切到紫色 USB 并显示「USB 有线已就绪」；点「刷新检测」或 Wi-Fi 变化不会再把它覆盖回 Wi-Fi 结果；USB 按钮文字随状态变化（未连接 / 离线 / 未就绪 / 已连接）。
+- **USB 热插拔监听（v2.2 新增）**：隐藏窗口截获 `WM_DEVICECHANGE`（`DBT_DEVNODES_CHANGED` 等），去抖 1.6 秒后强制刷新状态并写日志；3 秒轮询同时兜底读取 USB 状态。
+- **插入 USB 自动切换（v2.2 新增，默认关闭）**：高级设置里的开关。开启后，在 LAN / Direct 模式下插入 USB 且队列在线时自动切到 USB 并推送 Word；拔出后切回上次的 LAN / Direct 模式。开关保存在 `config.json` 第 6 项。
+- **打印测试页离线提醒（v2.2 新增）**：目标为离线 USB 队列时先弹确认框，提示可能产生积压任务。
 
 ## v2.1 功能
 
@@ -46,9 +54,9 @@ Windows 小工具（PowerShell 5.1 + WinForms）：在 Brother DCP-T725DW 的 **
 PrinterSwitch.ps1          主程序（PowerShell 5.1 + WinForms）
 build.py                   纯 Python 打包脚本（生成 x64 启动器并嵌入压缩后的脚本）
 README.md                  GitHub 项目说明
-README_V2.1.txt            版本说明
+README_V2.2.txt            版本说明
 docs/                      图文使用说明书与界面截图
-dist/                      打包输出：Brother_PrinterSwitch_v2.1.exe
+dist/                      打包输出：Brother_PrinterSwitch_v2.2.exe
 backup_v1.7_2026-12-17/    历史备份（不纳入 git）
 ```
 
@@ -60,7 +68,7 @@ backup_v1.7_2026-12-17/    历史备份（不纳入 git）
 python build.py
 ```
 
-输出：`dist\Brother_PrinterSwitch_v2.1.exe`。
+输出：`dist\Brother_PrinterSwitch_v2.2.exe`。
 
 打包原理：`build.py` 手写 x64 启动器（MZ/PE、导入表、资源节），把 `PrinterSwitch.ps1` 以 UTF-8 读取、gzip 压缩、base64 编码后写入 exe 的 `.data` 节（前后标记 `@@BTWLAN-BEGIN@@` / `@@BTWLAN-END@@`）。图标/清单/版本资源母本依次查找：本机 v1.5 路径 → `dist\` 当前版本 → 根目录或备份目录中的历史 exe。
 
